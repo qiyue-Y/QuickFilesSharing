@@ -239,6 +239,12 @@ label.qbtn.primary input { position: absolute; width: 1px; height: 1px; opacity:
 }
 .fcell:hover .frow { background: linear-gradient(90deg, rgba(var(--rgb-gold), .08), rgba(var(--rgb-gold), 0) 60%); }
 .fcell.is-done .frow { background: linear-gradient(90deg, rgba(var(--rgb-lily), .12), rgba(var(--rgb-lily), 0) 60%); }
+/* 文件直链定位：金色脉冲三下（每下 0.4s） */
+@keyframes fileHit {
+  from { background-color: rgba(var(--rgb-gold), .26); box-shadow: inset 0 0 0 1px rgba(var(--rgb-gold), .6); }
+  to { background-color: rgba(var(--rgb-gold), 0); box-shadow: inset 0 0 0 1px rgba(var(--rgb-gold), 0); }
+}
+.fcell.is-hit .frow { animation: fileHit .4s ease-out 3; }
 .ftype {
   flex: none; display: inline-flex; color: var(--qfs-muted-foreground);
   transition: color .25s ease, transform .25s ease;
@@ -270,6 +276,10 @@ label.qbtn.primary input { position: absolute; width: 1px; height: 1px; opacity:
 .fhash:hover { color: var(--gold-glint); border-bottom-color: var(--gold-glint); }
 .fhash.fresh { color: var(--water-lavender); border-bottom-color: rgba(var(--rgb-lavender), .4); }
 .factions { flex: none; display: flex; gap: 8px; }
+.flink { display: inline-flex; align-items: center; gap: 4px; }
+.flink-ico { display: none; }
+/* 上传中的行还没有可分享的最终文件，链接按钮先藏起来 */
+.fcell.transferring .flink { display: none; }
 
 /* ---------- 行内传输区 ---------- */
 .fprog {
@@ -569,6 +579,10 @@ details.verify-help[open] summary { color: var(--gold-glint); margin-bottom: 6px
   .clip-list-empty { padding: 18px 8px; }
   .sendrow { flex-direction: column; }
   #clip-input, .sendrow .qbtn { width: 100%; }
+  /* 三个按钮并排时文件名只剩 62px：链接按钮在窄屏收成图标 */
+  .flink-txt { display: none; }
+  .flink-ico { display: block; }
+  .flink { padding-left: 10px; padding-right: 10px; }
 }
 
 /* ---------- 减弱动效 ---------- */
@@ -579,6 +593,8 @@ details.verify-help[open] summary { color: var(--gold-glint); margin-bottom: 6px
     transition-duration: .01ms !important;
   }
   .mote { display: none; }
+  /* 减弱动效时不脉冲，改成静态底色（class 1.4s 后移除，等于淡出） */
+  .fcell.is-hit .frow { animation: none; background-color: rgba(var(--rgb-gold), .18); }
   .reveal { opacity: 1; transform: none; }
   .tl { background: none; color: var(--dusk-cream); -webkit-text-fill-color: var(--dusk-cream); }
 }

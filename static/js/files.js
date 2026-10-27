@@ -87,6 +87,7 @@ export function makeRow({ name, size, mtime, sha256 }) {
             </div>
             <div class="factions">
                 <button type="button" class="qbtn sm dl">下载</button>
+                <button type="button" class="qbtn sm flink" title="复制这个文件的分享链接" aria-label="复制文件链接"><svg class="flink-ico" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M6.6 9.4l2.8-2.8"/><path d="M7.3 4.9l1-1a2.5 2.5 0 013.5 3.5l-1 1"/><path d="M8.7 11.1l-1 1a2.5 2.5 0 01-3.5-3.5l1-1"/></svg><span class="flink-txt">链接</span></button>
                 <button type="button" class="qbtn sm danger del">删除</button>
             </div>
         </div>` + PROG_SKELETON;
@@ -123,6 +124,37 @@ function updateRowHash(filename, sha256) {
 
 let ctxRef = null;
 
+/* 文件直链：登录流程确认用户后调用，下一次列表渲染时定位并高亮（只消费一次） */
+let pendingHit = '';
+
+export function locateFile(filename) {
+    pendingHit = filename || '';
+}
+
+const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+function hitRow(filename) {
+    const cell = Array.from(listEl.querySelectorAll('.fcell'))
+        .find(c => c.dataset.filename === filename);
+    if (!cell) {
+        toast(`没找到「${filename}」，可能已被删除或改名`, 'error');
+        return;
+    }
+    cell.scrollIntoView({ block: 'center', behavior: reduceMotion ? 'auto' : 'smooth' });
+    cell.classList.add('is-hit');
+    setTimeout(() => cell.classList.remove('is-hit'), 1400);
+    setTimeout(() => toast(`已定位：${filename}`, 'success'), reduceMotion ? 0 : 360);
+}
+
+function copyFileLink(filename) {
+    const username = ctxRef.getUsername();
+    shareOrigin().then(origin => {
+        const url = `${origin}/?u=${encodeURIComponent(username)}&f=${encodeURIComponent(filename)}`;
+        if (copyText(url)) toast('链接已复制', 'success');
+        else toast('复制失败，请从地址栏手动复制', 'error');
+    }).catch(err => toast('复制失败：' + err.message, 'error'));
+}
+
 export function loadFiles() {
     const username = ctxRef.getUsername();
     if (!username) return Promise.resolve();
@@ -132,11 +164,20 @@ export function loadFiles() {
             const files = data.files || [];
             if (files.length === 0) {
                 listEl.innerHTML = '<div class="file-list-empty">池底空空 · 还没有文件</div>';
+                if (pendingHit) {
+                    toast(`${username} 的文件列表是空的`, 'info');
+                    pendingHit = '';
+                }
                 return;
             }
             const frag = document.createDocumentFragment();
             files.forEach(f => frag.appendChild(makeRow(f)));
             listEl.appendChild(frag);
+            if (pendingHit) {
+                const name = pendingHit;
+                pendingHit = '';
+                hitRow(name);
+            }
         })
         .catch(err => toast('文件列表加载失败：' + err.message, 'error'));
 }
@@ -146,6 +187,7 @@ listEl.addEventListener('click', e => {
     if (!cell) return;
     const filename = cell.dataset.filename;
     if (e.target.closest('.dl')) ctxRef.startDownload(cell, filename);
+    else if (e.target.closest('.flink')) copyFileLink(filename);
     else if (e.target.closest('.del')) removeFile(cell, filename);
     else if (e.target.closest('.fhash')) openHashModal(filename, e.target.closest('.fhash'));
 });

@@ -4,8 +4,9 @@
  * 背景只有 pond.css 的 .bg-layer 一层，登录态由 body[data-stage="login"] 压住主内容，
  * 两个方向（进入 / 退出登录）走同一组 opacity 过渡，中间不插揭示层、也不空等。 */
 
-import { toast } from './ui.js';
+import { toast, confirmDialog } from './ui.js';
 import { rememberUser, forgetUser, rememberedUser } from './hud.js';
+import { locateFile } from './files.js';
 
 const stage = document.getElementById('login-gate');
 const input = document.getElementById('username-input');
@@ -17,6 +18,17 @@ let busy = false;
 let timers = [];
 
 let ctxRef = null;
+
+/* 文件直链的 ?f= 与 ?u=：只在进入的用户与链接用户一致时定位（u 缺省则跟着当前用户走） */
+let linkUser = '';
+let linkFile = '';
+
+function consumeLink(username) {
+    if (!linkFile) return;
+    if (linkUser && linkUser !== username) return;
+    locateFile(linkFile);
+    linkFile = '';
+}
 
 function later(fn, ms) { timers.push(setTimeout(fn, ms)); }
 function clearTimers() { timers.forEach(clearTimeout); timers = []; }
@@ -50,6 +62,7 @@ function enter(username) {
     if (rememberBox.checked) rememberUser(username);
     else forgetUser();
     syncClearBtn();
+    consumeLink(username);
     ctxRef.setUsername(username);
 
     if (reduceMotion) {
@@ -81,15 +94,29 @@ export function init(ctx) {
 
     ctx.onUserChange(username => { if (!username) resetStage(); });
 
+    const params = new URLSearchParams(location.search);
+    linkUser = (params.get('u') || '').trim().slice(0, 32);
+    linkFile = (params.get('f') || '').trim();
+
     const saved = rememberedUser();
     if (saved) {
         rememberBox.checked = true;
         ctx.setUsername(saved);
         hideStage();
+        // 链接指向另一个用户：问一次再切，避免"点开链接什么也没发生"，也不静默换身份
+        if (linkFile && linkUser && linkUser !== saved) {
+            confirmDialog({
+                title: '打开文件链接',
+                body: `此链接属于「${linkUser}」，当前记住的用户是「${saved}」。要切换过去并定位文件吗？`,
+                okText: '切换',
+                onOk: () => { input.value = linkUser; enter(linkUser); },
+            }).then(ok => {
+                if (!ok) toast(`链接属于「${linkUser}」，当前是「${saved}」`, 'info');
+            });
+        }
         return;
     }
-    const prefill = new URLSearchParams(location.search).get('u');
-    if (prefill) input.value = prefill.trim().slice(0, 32);
+    if (linkUser) input.value = linkUser;
     syncClearBtn();
     document.body.classList.add('login-pending');
     input.focus();

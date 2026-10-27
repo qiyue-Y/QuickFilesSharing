@@ -100,7 +100,7 @@ for f in static/js/*.js; do node --check "$f" || echo "FAIL $f"; done
 - 下载：≤1GB 前端分片并行（内存约束，勿改回整文件驻留）；>1GB 走 `/api/download` 交给浏览器下载管理器（阈值 `NATIVE_DL_LIMIT`），其 ETag/Range 是断点续传依赖，勿动
 - `safe_filename` / `normalize_username` 是所有入口的路径安全防线，新接口必须接入
 - 留言板：`GET/POST /api/board`（username 仍走 query/body），全员一块板、`BOARD_VISIBLE = 5` 只取最近 5 条，更早的留在 `messages.db` 不删；INSERT 用 `_board_lock` 串行化，`GET ?after=<latest_id>` 命中最新返回 `unchanged: true`；删除走 `POST /api/board/delete`，`delete_message()` 在 `_board_lock` 里比对 `author == username`，不匹配 403、不存在 404（用户名是自选的，这条只是"界面上删自己的"，不是安全边界）；前端删完调 `reload()` 而不是 `load()`——删中间那条时 `latest_id` 不变，带 `after` 的请求会被判成"没变化"；留言文本与设备名只进 `textContent`（设备名过 `normalize_device`：压平空白、去控制字符、限长 24），长留言靠 `.clip-text.collapsed` 折到 10 行，`fitClamps()` 量过 `scrollHeight` 才决定显不显「展开」
-- 分享链路：登录页读 `?u=<用户名>` 预填（"记住我"命中时直接自动进入、不看 query）；顶栏"二维码"按钮弹 `shareOrigin()+'/?u='+当前用户` 的离线二维码（vendor/qrcode.js 现画 SVG，无在线服务依赖）
+- 分享链路：登录页读 `?u=<用户名>` 预填，"记住我"命中时直接自动进入；**若链接的 `u` 与记住的用户不同，弹确认框问是否切换**（2026-10-27 起，此前是"命中记住我就完全不看 query"）。顶栏"二维码"按钮弹 `shareOrigin()+'/?u='+当前用户` 的离线二维码（vendor/qrcode.js 现画 SVG，无在线服务依赖）。文件行的「链接」按钮复制 `?u=<用户>&f=<文件名>`：`login.js` 的 `consumeLink()` 在进入用户时交给 `files.js` 的 `locateFile()`，列表渲染完滚动到该行并闪三下；**只消费一次**，找不到只 toast 提示，不自动下载
 - 存储目录锚定 `__file__`（勿改回 CWD 相对路径，会复现"/api/download 与其他接口基准分裂"）
 
 ## 约定
