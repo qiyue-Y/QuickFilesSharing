@@ -1,8 +1,15 @@
 # QuickFilesSharing
 
+[![checks](https://github.com/qiyue-Y/QuickFilesSharing/actions/workflows/ci.yml/badge.svg)](https://github.com/qiyue-Y/QuickFilesSharing/actions/workflows/ci.yml)
+[![Python 3.13](https://img.shields.io/badge/python-3.13-blue)](https://www.python.org/downloads/)
+[![MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+![no build step](https://img.shields.io/badge/build%20step-none-informational)
+
+> **LAN message board + big-file transfer, one Python file.** Start it on a Windows PC and every other machine or phone on the same network can push files and paste text from a browser — no client to install, no account, no build step, no cloud. Files are separated per user name, the board is shared by everyone. **Trusted-LAN only: it has no authentication, so don't expose it to the internet** (see [Security boundaries](#安全边界部署前请读这一段)).
+
 局域网留言板 + 大文件快传服务。Windows 电脑上启动，同一局域网的电脑 / 手机用浏览器打开即可互传文本与文件，无需账号密码，无需装客户端。
 
-当前版本：**1.3**（版本号同时记在 git tag 与 `pyproject.toml`，规矩见 `AGENTS.md`「版本与发布」；许可证 MIT，见 `LICENSE`）
+当前版本：**1.3**（版本号同时记在 git tag 与 `pyproject.toml`，规矩见 [`AGENTS.md`](AGENTS.md)「版本与发布」；许可证 MIT，见 [`LICENSE`](LICENSE)）
 
 ![登录页：睡莲池背景 + 拱框展品 + 宣纸登录卡](assets/login.jpg)
 
@@ -36,8 +43,10 @@ Linux 服务器：`gunicorn -c gunicorn.conf.py http_messages_share:app`
 | `clipboards/messages.db` | 留言板（SQLite，WAL；开着库时同目录会有 `-wal` / `-shm` 附属文件）。旧的 `clipboards/<用户名>.txt` 已不再被读取，改名 `.migrated` 留在原地（旧文本备份；其内容不在当前数据库里，仅此一份） |
 | `files/<用户名>/` | 上传的文件；`.chunks/` 为分片临时目录（每轮上传含 `meta.json` 记录文件名与开始时间，24h 自动清扫）；`.hashes.json` 为校验码记录 |
 | `logs/app.log` | 运行日志（20MB × 5 滚动） |
-| `review-issues.md` | 问题清单：状态总表 + 已完结表 + 待实施正文（问题 / 解决方案 / 重要性 / 影响评估） |
-| `docs/YYYY-MM-DD.md` | 按日期归档的改动记录（问题 / 原因 / 解决方法 / 日期，含实测验证） |
+| [`review-issues.md`](review-issues.md) | 问题清单：状态总表 + 已完结表 + 待实施正文（问题 / 解决方案 / 重要性 / 影响评估） |
+| [`review-p2.md`](review-p2.md) | 评审判定为"理论风险、不修"的报备清单 |
+| [`docs/`](docs/) | 按日期归档的改动记录（问题 / 原因 / 解决方法 / 日期，含实测验证），如 [`docs/2026-10-26.md`](docs/2026-10-26.md) |
+| [`docs/todo.md`](docs/todo.md) | 尚未排期的待办：影响力（让别人搜得到、看得懂、试得快）+ 同类项目借鉴清单 |
 
 ## 注意事项
 
