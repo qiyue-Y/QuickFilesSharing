@@ -10,6 +10,26 @@ function url(path, params) {
     return path + '?' + new URLSearchParams(params);
 }
 
+/* 每浏览器会话 token（16 位 hex，存 localStorage）：只用于下载审计日志，
+ * 不是鉴权凭据。同一个页面的所有分片请求共用它，日志才能把一次下载串起来。 */
+const CLIENT_TOKEN_KEY = 'qfs_client_token';
+let clientTokenCache = null;
+
+export function clientToken() {
+    if (clientTokenCache) return clientTokenCache;
+    let stored = null;
+    try { stored = localStorage.getItem(CLIENT_TOKEN_KEY); } catch (e) { /* 隐私模式 */ }
+    if (stored && /^[A-Za-z0-9_-]{8,64}$/.test(stored)) {
+        clientTokenCache = stored;
+        return clientTokenCache;
+    }
+    const bytes = new Uint8Array(8);
+    crypto.getRandomValues(bytes);
+    clientTokenCache = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+    try { localStorage.setItem(CLIENT_TOKEN_KEY, clientTokenCache); } catch (e) { /* 写不进去就沿用本次内存值 */ }
+    return clientTokenCache;
+}
+
 async function getJSON(path, params) {
     const res = await fetch(url(path, params));
     return res.json();
@@ -39,8 +59,8 @@ export const api = {
     abortUpload: (username, fileId) => postJSON('/api/upload/abort', { username, file_id: fileId }),
 
     chunkUploadUrl: (username, filename) => url('/api/upload/chunk', { username, filename }),
-    chunkDownloadUrl: (username, filename) => url('/api/download/chunk', { username, filename }),
-    downloadUrl: (username, filename) => url('/api/download', { username, filename }),
+    chunkDownloadUrl: (username, filename) => url('/api/download/chunk', { username, filename, token: clientToken() }),
+    downloadUrl: (username, filename) => url('/api/download', { username, filename, token: clientToken() }),
 };
 
 /* 复制给别人的地址：页面用 localhost 打开时换成服务器局域网 IP，否则接收端连不上。

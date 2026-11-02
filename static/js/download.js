@@ -86,6 +86,7 @@ function downloadChunked(cell, username, filename, fileSize) {
         });
         xhr.addEventListener('error', () => reject(new Error('网络错误')));
         xhr.addEventListener('abort', () => reject(new Error('已取消')));
+        if (token.cancelled) { reject(new Error('已取消')); return; }
         xhr.open('GET', api.chunkDownloadUrl(username, filename));
         xhr.setRequestHeader('Range', `bytes=${start}-${end}`);
         xhr.send();
@@ -94,7 +95,7 @@ function downloadChunked(cell, username, filename, fileSize) {
     (async () => {
         const queue = Array.from({ length: totalChunks }, (_, i) => i);
         const inFlight = new Set();
-        while (queue.length > 0) {
+        while (queue.length > 0 && !token.cancelled) {
             const idx = queue.shift();
             const p = downloadChunk(idx).catch(async err => {
                 if (token.cancelled) throw err;
@@ -121,7 +122,7 @@ function downloadChunked(cell, username, filename, fileSize) {
         })
         .catch(err => {
             release(token);
-            prog.fail(token.cancelled ? '下载已取消' : '下载失败：' + err.message);
+            prog.fail(token.cancelled ? '下载已取消' : '下载失败：' + err.message, token.cancelled);
         });
 }
 

@@ -9,7 +9,7 @@
 - `static/css/` — `tokens.css`（色板/字体栈/@font-face；色相只在这里定义一次：11 个 `--rgb-*` 通道三元组是唯一的源，整色令牌由它派生 `--gold-glint: rgb(var(--rgb-gold))`，界面里带透明度一律写 `rgba(var(--rgb-gold), .55)`，**不要再落新的 `rgba(242,207,143,…)` 字面量**；例外是 E-0925-1 挂起的 14 处深墨色裸值（通道 `4,11,15`～`11,26,32`，拍板接受现状，见 `review-issues.md`），这 14 处之外不许再添加裸色值）、`pond.css`（背景层/粒子/标题渐变）、`ui.css`（topbar/panel/文件行/弹窗/toast/媒体查询）、`login.css`（登录台：拱框展品 + 宣纸登录卡，规则全部收在 `#login-gate` 作用域内；转场不用整屏遮挡层，进入/退出两个方向共用 `body[data-stage]` 驱动的一组 opacity 过渡）
 - `static/js/` — 原生 ES Module，无构建无框架（13 个模块 + `vendor/qrcode.js` 自托管 MIT 库，末尾补了 ESM 导出行），`main.js` 汇总并按 hud→files→upload→download→board→login 顺序 `init(ctx)` 初始化；`api.js` 收口 15 个接口（含 `shareOrigin()`：页面用 localhost 打开时把复制给别人的地址换成局域网 IP），`ui.js` 管 toast/复制/焦点圈定弹窗与通用确认框 `confirmDialog()`（危险操作一律用它，不用原生 confirm），`format.js` 收口格式化与文件图标，`transfer.js` 是单传输闸门，`upload.js` 是分片上传 + 整页拖放（提示层 `.drop-veil`；弹窗开着时投放不触发上传），`verify.js` 是页面内一键校验（纯 JS SHA-256 跑在 Blob URL Worker 里——非安全上下文没有 `crypto.subtle`），`board.js` 是留言板（5s 轮询 + `after` 增量 + 长留言折叠 / 删自己那条）。模块作用域里的函数不在 `window` 上，**事件一律在模块内 `addEventListener`（列表行用委托），不写内联 `onclick`**
 - `static/img/` `static/fonts/` — 睡莲池背景/画廊图 + 自托管 woff2
-- `files/<用户名>/` — 用户文件；`.chunks/` 分片临时目录（含 `meta.json`：文件名+开始时间；启动清扫 mtime>24h，逐条记日志）；`.hashes.json` 哈希记录
+- `files/<用户名>/` — 用户文件；`.uploads/<file_id>/` 上传临时目录（`data.bin` 是 4 路按片偏移写入的同一文件，`meta.json` 记录文件名/大小/已收分片，逐片 fsync 后原子更新；完成后 `os.replace` 改名进用户目录，启动清扫 mtime>24h，逐条记日志）；`.hashes.json` 哈希记录
 - `clipboards/messages.db` — 留言板（SQLite，标准库 `sqlite3`，WAL）。全员共享一块板，页面只展示最近 5 条（`BOARD_VISIBLE`），更早的留在库里。**代码不读旧的 `clipboards/<user>.txt`**（旧文件已改名 `.migrated` 留在原地，内容不在当前数据库里、仅此一份；别再往启动流程里加兼容迁移）
 - `logs/app.log` — 运行日志（20MB×5 滚动）
 - `review-issues.md` — **三块**：状态总表（每个编号一行：状态/重要性/详情在哪）→ 已完结表（一行一条，详情在 `docs/`）→ 待实施正文（四要素，代码缺陷类未完成事项的详细来源）。**改敏感区域前先读**；一件事做完 = 正文删掉 + `docs/` 当天写记录 + 两张表各加一行。**影响力 / 试用手续类待办不写在这里**，收在 `docs/todo.md`，本文件状态总表只留一行指针（2026-10-26 用户指定的分工）
@@ -93,21 +93,23 @@ for f in static/js/*.js; do node --check "$f" || echo "FAIL $f"; done
 
 ## 架构与协议要点
 
-- 分片上传协议（前端↔后端必须一致）：分片 = 裸 body POST `/api/upload/chunk?username=<u>&filename=<原文件名>`（filename 仅进日志与分片目录的 `meta.json`，绝不参与拼路径；请求头只允许 latin-1 所以中文名走 query），元数据在 `X-File-Id` / `X-Chunk-Index` 请求头；首片落盘记 INFO「上传开始」，"只有开始没有合并完成"= 中断签名；合并 POST `/api/upload/merge` 必带 `total_chunks`，后端校验分片序号 0..N-1 齐全，缺片 400 并清分片；`merge_chunks` 只认 `chunk_*`（目录里还有 meta.json）。**断点续传**：file_id 由 `FNV-1a(名|大小|lastModified)` 派生（同文件恒同 id），`GET /api/upload/status` 返回已收分片 `[{index,size}]`，前端只复用大小分毫不差的片（截断片自动重传），续传窗口即 sweep 的 24h
+- 上传协议（前端↔后端必须一致）：分片 = 裸 body POST `/api/upload/chunk?username=<u>&filename=<原文件名>`（filename 仅进日志与 `meta.json`，绝不参与拼路径；请求头只允许 latin-1 所以中文名走 query），`X-File-Id` / `X-Chunk-Index` / `X-File-Size` 走请求头；首片到达即建 `.uploads/<file_id>/meta.json` 并记 INFO「上传开始」，"只有开始没有完成"= 中断签名。**按片偏移写入**：每片 `seek(index*CHUNK_SIZE)` 写同一个 `data.bin`（4 路并行的 offset 互不重叠，数据写入不拿锁），写完 `fsync` 后在 `upload_lock()` 里用「临时文件 + fsync + os.replace」原子更新 meta 的 `received`；同片重复写按幂等直接回 `already`。完成 POST `/api/upload/merge` 必带 `total_chunks`，后端校验 0..N-1 齐全、每片长度分毫不差、`data.bin` 大小 == 文件大小，然后 `exclusive_path()` + `open('xb')` 占名、`os.replace` 改名，缺片/损坏 400 并清理临时目录。**断点续传**：file_id 由 `FNV-1a(名|大小|lastModified)` 派生（同文件恒同 id），`GET /api/upload/status` 返回 meta 里的已收分片 `[{index,size}]`，前端只复用大小分毫不差的片（截断片自动重传），meta 落后于磁盘时那片会重传覆盖，续传窗口即 sweep 的 24h
 - **username 只能走 query/body，绝不能放请求头**（HTTP 头仅 latin-1，中文用户名会炸）
 - 重名处理统一走 `exclusive_path()` + `open('xb')` 独占创建，绝不覆盖已有文件
-- 哈希计算全在后台，请求线程永不整读文件：merge 顺带算 + 启动对账 + 常驻 `hash-worker` 线程（`/api/files` 每次 listdir 时把无有效记录的文件搭便车入队；`/api/file/hash` 无记录时入队并返回 `computing: true`，前端每 3s 轮询到出值为止、拿到值顺手回写列表那一行——行文字不再停在渲染时的快照）
+- 哈希计算全在后台，请求线程永不整读文件：完成上传时只入队（不在 merge 等待路径上）+ 启动对账 + 常驻 `hash-worker` 线程（`/api/files` 每次 listdir 时把无有效记录的文件搭便车入队；`/api/file/hash` 无记录时入队并返回 `computing: true`）。前端在文件列表渲染后对仍无值的行每 3s 问一次，取到就回写并停止问该行，全部有值后停表；打开校验码弹窗时另有同节奏轮询
+- 文件行按钮：传输中（`.fcell.transferring`）只显示「取消」，位置占原「下载」的槽（`.fp-cancel` 在 `.factions` 第一位），下载/链接/删除三个按钮隐藏；传输结束恢复。取消按钮由 `makeRow()` 固定渲染，`progress.js` 只切换显隐，不再往每 200ms 重刷的 `.fp-meta` 里塞按钮
 - 下载：≤1GB 前端分片并行（内存约束，勿改回整文件驻留）；>1GB 走 `/api/download` 交给浏览器下载管理器（阈值 `NATIVE_DL_LIMIT`），其 ETag/Range 是断点续传依赖，勿动
+- 下载审计：`/api/download` 与 `/api/download/chunk` 的 query 带 `token`（每浏览器会话 16 位 hex，存 `localStorage.qfs_client_token`，**只用于日志关联，不是鉴权**）；每条下载日志固定带 user / file / token / from（`request.remote_addr`），手工请求没带 token 记 `-`。命令行的 curl/aria2 链接同样带这个 token
 - `safe_filename` / `normalize_username` 是所有入口的路径安全防线，新接口必须接入
 - 留言板：`GET/POST /api/board`（username 仍走 query/body），全员一块板、`BOARD_VISIBLE = 5` 只取最近 5 条，更早的留在 `messages.db` 不删；INSERT 用 `_board_lock` 串行化，`GET ?after=<latest_id>` 命中最新返回 `unchanged: true`；删除走 `POST /api/board/delete`，`delete_message()` 在 `_board_lock` 里比对 `author == username`，不匹配 403、不存在 404（用户名是自选的，这条只是"界面上删自己的"，不是安全边界）；前端删完调 `reload()` 而不是 `load()`——删中间那条时 `latest_id` 不变，带 `after` 的请求会被判成"没变化"；留言文本与设备名只进 `textContent`（设备名过 `normalize_device`：压平空白、去控制字符、限长 24），长留言靠 `.clip-text.collapsed` 折到 10 行，`fitClamps()` 量过 `scrollHeight` 才决定显不显「展开」
-- 分享链路：登录页读 `?u=<用户名>` 预填，"记住我"命中时直接自动进入；**若链接的 `u` 与记住的用户不同，弹确认框问是否切换**（2026-10-27 起，此前是"命中记住我就完全不看 query"）。顶栏"二维码"按钮弹 `shareOrigin()+'/?u='+当前用户` 的离线二维码（vendor/qrcode.js 现画 SVG，无在线服务依赖）。文件行的「链接」按钮复制 `?u=<用户>&f=<文件名>`：`login.js` 的 `consumeLink()` 在进入用户时交给 `files.js` 的 `locateFile()`，列表渲染完滚动到该行并闪三下；**只消费一次**，找不到只 toast 提示，不自动下载
+- 分享链路：登录页读 `?u=<用户名>` 预填；本地记住的用户（`localStorage.clipboard_last_user` 存 `{u, exp}`，自登录/切换起固定 72h，自动进入不续期）命中时直接自动进入，过期即删并回登录页；**若链接的 `u` 与记住的用户不同，弹确认框问是否切换**（2026-10-27 起，此前是"命中记住我就完全不看 query"）。顶栏不再提供「记住我 / 清除记住的用户 / 退出」，切换用户时写新的 72h 记录。顶栏"二维码"按钮弹 `shareOrigin()+'/?u='+当前用户` 的离线二维码（vendor/qrcode.js 现画 SVG，无在线服务依赖）。文件行的「链接」按钮复制 `?u=<用户>&f=<文件名>`：`login.js` 的 `consumeLink()` 在进入用户时交给 `files.js` 的 `locateFile()`，列表渲染完滚动到该行并闪三下；**只消费一次**，找不到只 toast 提示，不自动下载
 - 存储目录锚定 `__file__`（勿改回 CWD 相对路径，会复现"/api/download 与其他接口基准分裂"）
 
 ## 约定
 
 - git：提交前先展示变更摘要；commit message 简洁英文；未经用户明确要求不 commit/push
 - 日志：落文件 + 控制台，异常必须 `log.exception` 带堆栈，禁止静默 except；对客户端只给友好文案，细节进日志
-- 分片级请求日志用 DEBUG（降噪），完成/合并/中断等关键事件保持 INFO；传输测试必须记录并报告时间与速度（curl `-w` / aria2 摘要）
+- 分片级请求日志用 DEBUG（降噪），上传完成/取消/中断等关键事件保持 INFO；传输测试必须记录并报告时间与速度（curl `-w` / aria2 摘要）
 - 测试用一次性用户名（pytest9/pytest10 风格）并**事后清理**产生的文件与目录；`files/`、`clipboards/` 是用户数据（已 gitignore），不得移动或删除其中内容（`files/<用户名>/` 下含用户私有证书文件）
 - 命名：元素 id 一律 kebab-case（HTML 惯例，2026-09-26 已把 1.0 遗留的 27 个驼峰 id 全部改掉），JS 变量保持 camelCase；改 HTML 不许漂回驼峰
 - 沟通：中文回复，结论先行；改动需用户点头后才动手，先报告问题与方案
@@ -127,5 +129,5 @@ for f in static/js/*.js; do node --check "$f" || echo "FAIL $f"; done
 - `threading.Timer` 不接受 `daemon` 参数；`cmd.exe` 按 GBK 解析 .bat（本项目不使用 .bat，若引入必须纯 ASCII）
 - 局域网 http 无 secure context：`crypto.subtle` / StreamSaver / showSaveFilePicker 全不可用；复制用 `execCommand` 兜底；前端落盘只能靠浏览器原生下载
 - `send_from_directory` 以 `app.root_path` 为基准，与其他接口的 CWD 基准曾经分裂（已修，勿回退）
-- Windows 下被打开的文件删不掉，**父目录改名也不行**（Python 内置 `open()` 的句柄不带 FILE_SHARE_DELETE，`os.rename` 同样撞 WinError）——清理写入中的分片目录只能重试等句柄松手（`cleanup_chunks` 的 5×200ms 就是为此），别想用 rename 绕过（R4-P1-1 实测）
+- Windows 下被打开的文件删不掉，**父目录改名也不行**（Python 内置 `open()` 的句柄不带 FILE_SHARE_DELETE，`os.rename` 同样撞 WinError）——清理写入中的上传目录只能重试等句柄松手（`cleanup_upload` 的 5×200ms 就是为此），别想用 rename 绕过（R4-P1-1 实测）
 - 本机 IDM 的浏览器集成会劫持带 `Range` 的分片下载：页面侧收到它自造的 `HTTP 204`（`connection: close`、无 `Content-Range`），服务端日志仍是 206。实测 19.5KB 单分片正常、200MB 七分片必断。测前端分片下载前先关 IDM 集成

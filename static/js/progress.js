@@ -24,16 +24,15 @@ export function bindRowProgress(cell, opts) {
     let lastTotal = 0;
     let lastTime = startTime;
 
-    const cancelBtn = document.createElement('button');
-    cancelBtn.type = 'button';
-    cancelBtn.className = 'qbtn sm danger fp-cancel';
-    cancelBtn.textContent = '取消';
-    cancelBtn.addEventListener('click', () => opts.onCancel && opts.onCancel());
+    // 取消按钮由 makeRow 固定在 .factions 第一个位置（原「下载」的位置），这里只负责显隐；
+    // 不再每 200ms 被 meta.innerHTML 摘掉重挂，点击不会丢
+    const cancelBtn = cell.querySelector('.fp-cancel');
+    if (cancelBtn) cancelBtn.addEventListener('click', () => opts.onCancel && opts.onCancel());
 
     function renderMeta(html, showCancel) {
         meta.innerHTML = html;
         // 取消按钮只活在传输中，否则会出现"按钮在、传输已结束"的残留态
-        if (showCancel) meta.appendChild(cancelBtn);
+        if (cancelBtn) cancelBtn.hidden = !showCancel;
     }
 
     function tick() {
@@ -96,11 +95,11 @@ export function bindRowProgress(cell, opts) {
             renderMeta(`${CHECK_SVG}<span>完成 · 平均 ${formatSpeed(avg)} · 用时 ${formatTime(elapsed)}</span>`);
             setTimeout(() => opts.onDone && opts.onDone(), DONE_VISIBLE_MS);
         },
-        /** 失败/取消：停表并显示原因，等用户处置 */
-        fail(message) {
+        /** 失败/取消：停表并显示原因，等用户处置；immediate=true 时立刻撤销行（取消不必停留） */
+        fail(message, immediate) {
             clearInterval(timer);
             renderMeta(`<span>${message}</span>`);
-            setTimeout(() => opts.onFailed && opts.onFailed(message), 1200);
+            setTimeout(() => opts.onFailed && opts.onFailed(message), immediate ? 0 : 1200);
         },
         stop() {
             clearInterval(timer);

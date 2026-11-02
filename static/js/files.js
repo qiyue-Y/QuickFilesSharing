@@ -1,6 +1,6 @@
 /* files.js — 文件列表渲染、删除、文件信息弹窗（spec §4.1 / §4.3） */
 
-import { api, shareOrigin } from './api.js';
+import { api, shareOrigin, clientToken } from './api.js';
 import { verifyFile, VERIFY_MAX } from './verify.js';
 import { formatSize, formatDate, escapeHtml, fileIcon } from './format.js';
 import { toast, copyText, openModal, closeModal, closeOnBackdrop, confirmDialog, createGeneration } from './ui.js';
@@ -28,7 +28,9 @@ function verifyCommands(filename) {
 }
 
 function downloadCommands(username, filename, origin) {
-    const url = `${origin}/api/download?username=${encodeURIComponent(username)}&filename=${encodeURIComponent(filename)}`;
+    // 命令行下载也带上当前浏览器的会话 token，服务端日志才能和页面操作对上
+    const params = new URLSearchParams({ username, filename, token: clientToken() });
+    const url = `${origin}/api/download?${params}`;
     return cmdRows([
         ['Windows · CMD', `curl -C - -o "${filename}" "${url}"`],
         ['Windows · PowerShell', `curl.exe -C - -o "${filename}" "${url}"`],
@@ -86,6 +88,7 @@ export function makeRow({ name, size, mtime, sha256 }) {
                 <div class="fsub"></div>
             </div>
             <div class="factions">
+                <button type="button" class="qbtn sm danger fp-cancel" hidden>取消</button>
                 <button type="button" class="qbtn sm dl">下载</button>
                 <button type="button" class="qbtn sm flink" title="复制这个文件的分享链接" aria-label="复制文件链接"><svg class="flink-ico" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M6.6 9.4l2.8-2.8"/><path d="M7.3 4.9l1-1a2.5 2.5 0 013.5 3.5l-1 1"/><path d="M8.7 11.1l-1 1a2.5 2.5 0 01-3.5-3.5l1-1"/></svg><span class="flink-txt">链接</span></button>
                 <button type="button" class="qbtn sm danger del">删除</button>
@@ -118,6 +121,49 @@ function updateRowHash(filename, sha256) {
         setHashBtn(cell.querySelector('.fhash'), sha256);
         return;
     }
+}
+
+/* ---------- 列表级哈希轮询 ----------
+ * /api/files 只把无记录的文件交给后台 worker 就立刻返回（当次 sha256 是 null），
+ * 算完没人再问，行就永远停在「校验码未记录」。这里对仍带 .fresh 的行每 3 秒问一次
+ * /api/file/hash；某一行拿到值就回写并停止再问它，全部有值后整只定时器停掉。
+ * 重新渲染 / 切用户会领新代际号，旧轮询自动作废，不会写回已拆掉的行。 */
+
+const HASH_POLL_MS = 3000;
+const hashPollGen = createGeneration();
+let hashPollTimer = null;
+
+function stopHashPoll() {
+    hashPollGen.next();
+    if (hashPollTimer) { clearTimeout(hashPollTimer); hashPollTimer = null; }
+}
+
+function startHashPoll() {
+    stopHashPoll();
+    const gen = hashPollGen.next();
+
+    const tick = async () => {
+        if (!hashPollGen.is(gen)) return;
+        const cells = Array.from(listEl.querySelectorAll('.fcell:not(.transferring)'))
+            .filter(c => c.querySelector('.fhash.fresh'));
+        if (cells.length === 0) { hashPollTimer = null; return; }   // 全部算出值，不再轮询
+        const username = ctxRef.getUsername();
+        if (!username) { hashPollTimer = null; return; }
+        await Promise.all(cells.map(cell => {
+            const name = cell.dataset.filename;
+            return api.fileHash(username, name)
+                .then(info => {
+                    if (!hashPollGen.is(gen)) return;
+                    if (info && info.success && !info.computing && info.sha256) {
+                        updateRowHash(name, info.sha256);
+                    }
+                })
+                .catch(() => { /* 单次失败下一轮再试 */ });
+        }));
+        if (!hashPollGen.is(gen)) return;
+        hashPollTimer = setTimeout(tick, HASH_POLL_MS);
+    };
+    tick();
 }
 
 /* ---------- 列表 ---------- */
@@ -157,13 +203,14 @@ function copyFileLink(filename) {
 
 export function loadFiles() {
     const username = ctxRef.getUsername();
-    if (!username) return Promise.resolve();
+    if (!username) { stopHashPoll(); return Promise.resolve(); }
     return api.files(username)
         .then(data => {
             listEl.innerHTML = '';
             const files = data.files || [];
             if (files.length === 0) {
                 listEl.innerHTML = '<div class="file-list-empty">池底空空 · 还没有文件</div>';
+                stopHashPoll();
                 if (pendingHit) {
                     toast(`${username} 的文件列表是空的`, 'info');
                     pendingHit = '';
@@ -173,6 +220,7 @@ export function loadFiles() {
             const frag = document.createDocumentFragment();
             files.forEach(f => frag.appendChild(makeRow(f)));
             listEl.appendChild(frag);
+            startHashPoll();   // 后台还没算完的行每 3 秒取一次，算完即停
             if (pendingHit) {
                 const name = pendingHit;
                 pendingHit = '';

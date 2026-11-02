@@ -1,5 +1,5 @@
-/* upload.js — 分片 4 路并行上传（裸 body + X-File-Id/X-Chunk-Index，协议一字未改）
- * 批量队列 + 服务器磁盘预检 + 行内进度。 */
+/* upload.js — 分片 4 路并行上传（裸 body + X-File-Id/X-Chunk-Index/X-File-Size，
+ * 服务端按片偏移写同一个临时文件）批量队列 + 服务器磁盘预检 + 行内进度。 */
 
 import { api, CHUNK_SIZE, PARALLEL_STREAMS, MAX_UPLOAD_SIZE } from './api.js';
 import { formatSize } from './format.js';
@@ -16,7 +16,7 @@ let ctxRef = null;
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 /** file_id 由 文件名|大小|lastModified 派生（FNV-1a 64bit，16 位 hex）：
- *  同一文件重复上传得到同一 id → 服务端 .chunks 里的合格分片可复用（断点续传）；
+ *  同一文件重复上传得到同一 id → 服务端 .uploads 里已收的分片可复用（断点续传）；
  *  任一属性变了就是新 id、从头传。纯十六进制满足后端 _FILE_ID_RE */
 function deriveFileId(file) {
     const s = `${file.name}|${file.size}|${file.lastModified}`;
@@ -65,15 +65,14 @@ async function uploadFiles(files) {
     const username = ctxRef.getUsername();
     if (!username) { toast('请先登录', 'error'); return; }
 
-    // 预检：合并期间分片与成品并存，峰值 ≈ 本批总量 + 最大文件，再留 5% 余量
+    // 预检：分片边传边写进同一个临时文件，峰值 ≈ 本批总量（改名后临时文件就是成品），留 5% 余量
     try {
         const disk = await api.disk();
         if (disk.success) {
             const totalBytes = files.reduce((s, f) => s + f.size, 0);
-            const maxBytes = files.reduce((m, f) => Math.max(m, f.size), 0);
-            const required = (totalBytes + maxBytes) * 1.05;
+            const required = totalBytes * 1.05;
             if (disk.free < required) {
-                toast(`服务器剩余空间不足：本次约需 ${formatSize(required)}（含合并期间的临时占用），当前可用 ${formatSize(disk.free)}`, 'error', 6000);
+                toast(`服务器剩余空间不足：本次约需 ${formatSize(required)}，当前可用 ${formatSize(disk.free)}`, 'error', 6000);
                 return;
             }
         }
@@ -159,10 +158,13 @@ function uploadOne(file, batch) {
             });
             xhr.addEventListener('error', () => chunkReject(new Error('网络错误')));
             xhr.addEventListener('abort', () => chunkReject(new Error('已取消')));
+            // 取消可能发生在派发下一片的间隙：已取消就绝不再发新请求
+            if (token.cancelled) { chunkReject(new Error('已取消')); return; }
             // 裸 body：不拼 multipart，服务端省一次临时文件写+读；filename 仅进服务端日志
             xhr.open('POST', api.chunkUploadUrl(username, file.name));
             xhr.setRequestHeader('X-File-Id', fileId);
             xhr.setRequestHeader('X-Chunk-Index', chunkIndex);
+            xhr.setRequestHeader('X-File-Size', String(file.size));
             xhr.send(blob);
         });
 
@@ -192,7 +194,7 @@ function uploadOne(file, batch) {
             let fatal = false;
             let firstError = null;   // 保住服务端拒绝的原始话术（如"磁盘空间不足"）
 
-            while (queue.length > 0 && !fatal) {
+            while (queue.length > 0 && !fatal && !token.cancelled) {
                 const idx = queue.shift();
                 const p = uploadChunk(idx).catch(async err => {
                     if (!firstError) firstError = err;
@@ -214,7 +216,7 @@ function uploadOne(file, batch) {
             if (fatal) throw firstError || new Error('部分分片上传失败');
         })()
             .then(() => {
-                prog.settle('正在合并分片…');
+                prog.settle('正在完成上传…');
                 return api.merge({
                     username,
                     file_id: fileId,
@@ -230,7 +232,7 @@ function uploadOne(file, batch) {
             })
             .catch(err => {
                 release(token);
-                prog.fail(token.cancelled ? '上传已取消' : '上传失败：' + err.message);
+                prog.fail(token.cancelled ? '上传已取消' : '上传失败：' + err.message, token.cancelled);
                 if (token.cancelled) err.cancelled = true;
                 reject(err);
             });

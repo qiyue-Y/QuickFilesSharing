@@ -7,7 +7,7 @@
 访问：http://localhost:5000（启动后自动打开浏览器；端口被旧实例占用时会拒绝启动）
 上传限制：最大30GB（支持分片并行上传，跑满带宽）
 下载：支持 Range 分片并行下载
-完整性：每个文件记录 SHA-256（上传/合并时顺带算出），可对比校验
+完整性：每个文件记录 SHA-256（上传完成后转后台线程计算），可对比校验
 日志：logs/app.log（滚动，20MB × 5），同时输出到控制台
 """
 
@@ -23,7 +23,6 @@ import sys
 import os
 import time
 import shutil
-import glob
 import threading
 import webbrowser
 from logging.handlers import RotatingFileHandler
@@ -47,6 +46,7 @@ _hash_lock = threading.Lock()       # 保护哈希记录的读改写
 # 输入校验：username/filename/file_id 直接拼进存储路径，必须挡住路径穿越
 _USERNAME_RE = re.compile(r"^[\w-]{1,32}$")   # \w 含中文等 Unicode 字母数字；上限 32 与前端 maxlength 同口径
 _FILE_ID_RE = re.compile(r"^[A-Za-z0-9]{1,64}$")
+_DOWNLOAD_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")   # 下载审计用，非鉴权
 
 # 留言板：全员共用一块板（文件仍按用户隔离），SQLite 单文件、标准库自带
 BOARD_VISIBLE = 5        # 页面只展示最近 5 条，更早的留在库里不展示
@@ -138,6 +138,12 @@ def bad_request(error):
     return jsonify({"success": False, "error": error}), 400
 
 
+def download_token():
+    """下载审计 token：浏览器会话生成后随 query 传来；手工请求没有就记 -"""
+    token = (request.args.get("token") or "").strip()
+    return token if _DOWNLOAD_TOKEN_RE.match(token) else "-"
+
+
 def board_conn():
     conn = sqlite3.connect(BOARD_DB, timeout=5.0)
     conn.row_factory = sqlite3.Row
@@ -227,42 +233,105 @@ def get_user_files_dir(username):
     return user_dir
 
 
-CHUNK_META = "meta.json"          # 分片目录里的元数据（文件名+开始时间），仅日志/清理用
+UPLOAD_TMP = ".uploads"           # 上传中的临时目录（每个 file_id 一个）
+UPLOAD_DATA = "data.bin"          # 4 路并行按片偏移写入的同一临时文件
+UPLOAD_META = "meta.json"         # 文件名/大小/已收分片记录，逐片原子更新
+
+# 同一 file_id 的 meta 读写必须串行化；data.bin 的写不拿这把锁（4 路并行的 offset 互不重叠）
+_upload_locks = {}
+_upload_locks_guard = threading.Lock()
 
 
-def chunk_dir_path(username, file_id):
-    """分片目录的纯路径，不建目录；要 mkdir 用 get_chunk_dir"""
-    return os.path.join(FILES_DIR, username, ".chunks", file_id)
+def upload_lock(username, file_id):
+    key = (username, file_id)
+    with _upload_locks_guard:
+        lock = _upload_locks.get(key)
+        if lock is None:
+            lock = _upload_locks[key] = threading.Lock()
+        return lock
 
 
-def get_chunk_dir(username, file_id):
-    """获取分片临时目录"""
-    chunk_dir = chunk_dir_path(username, file_id)
-    if not os.path.exists(chunk_dir):
-        os.makedirs(chunk_dir)
-    return chunk_dir
+def upload_dir_path(username, file_id):
+    """上传临时目录的纯路径，不建目录；要 mkdir 用 get_upload_dir"""
+    return os.path.join(FILES_DIR, username, UPLOAD_TMP, file_id)
 
 
-def cleanup_chunks(username, file_id):
-    """清理分片临时目录。取消上传时可能还有分片线程握着句柄在写（Windows 删不掉，改名也被挡），
+def get_upload_dir(username, file_id):
+    """获取（必要时创建）上传临时目录"""
+    upload_dir = upload_dir_path(username, file_id)
+    os.makedirs(upload_dir, exist_ok=True)
+    return upload_dir
+
+
+def cleanup_upload(username, file_id):
+    """清理上传临时目录。取消上传时可能还有分片线程握着 data.bin 在写（Windows 删不掉，改名也被挡），
     重试等写线程松手；仍删不掉只记日志，留给下次启动的 sweep 兜底"""
-    chunk_dir = chunk_dir_path(username, file_id)
+    upload_dir = upload_dir_path(username, file_id)
     for _ in range(5):
-        shutil.rmtree(chunk_dir, ignore_errors=True)
-        if not os.path.isdir(chunk_dir):
+        shutil.rmtree(upload_dir, ignore_errors=True)
+        if not os.path.isdir(upload_dir):
             return
         time.sleep(0.2)
-    log.warning("分片目录清理失败（仍被占用），留待启动清扫: %s", chunk_dir)
+    log.warning("上传临时目录清理失败（仍被占用），留待启动清扫: %s", upload_dir)
 
 
-def read_chunk_filename(chunk_dir):
-    """读分片目录里的 meta.json 拿原文件名，仅用于日志；没有/坏了记一条 warning 返回 ?"""
+def read_upload_meta(upload_dir):
+    """读 meta.json；没有返回 None，内容坏了记 warning 也按 None（下一次分片会重建）"""
+    path = os.path.join(upload_dir, UPLOAD_META)
     try:
-        with open(os.path.join(chunk_dir, CHUNK_META), "r", encoding="utf-8") as f:
-            return json.load(f).get("filename", "?")
+        with open(path, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+    except FileNotFoundError:
+        return None
     except (OSError, ValueError) as e:
-        log.warning("分片元信息读取失败（按 ? 处理）: %s: %s", chunk_dir, e)
-        return "?"
+        log.warning("上传元信息读取失败（按缺失处理）: %s: %s", upload_dir, e)
+        return None
+    return meta if isinstance(meta, dict) else None
+
+
+def write_upload_meta(upload_dir, meta):
+    """原子更新 meta：临时文件 fsync 后 os.replace，进程崩溃不会留下半截 JSON"""
+    path = os.path.join(upload_dir, UPLOAD_META)
+    tmp_path = path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp_path, path)
+
+
+def expected_chunk_size(idx, file_size):
+    """第 idx 片应有的字节数（末片按文件大小截）；序号越界返回 None。
+    空文件只有第 0 片、长度为 0"""
+    start = idx * CHUNK_SIZE
+    if file_size == 0:
+        return 0 if idx == 0 else None
+    if start >= file_size:
+        return None
+    return min(CHUNK_SIZE, file_size - start)
+
+
+def write_chunk_at(upload_dir, idx, stream, expected):
+    """把请求体流式写到 data.bin 的 idx*CHUNK_SIZE 偏移处，返回实收字节数。
+    写完 fsync：meta 里记下的每一片都必须真正落盘，续传才敢跳过它"""
+    data_path = os.path.join(upload_dir, UPLOAD_DATA)
+    if not os.path.exists(data_path):
+        try:
+            open(data_path, "xb").close()   # 并发首片：别人先建好就复用
+        except FileExistsError:
+            pass
+    written = 0
+    with open(data_path, "r+b") as dst:
+        dst.seek(idx * CHUNK_SIZE)
+        while written < expected:
+            buf = stream.read(min(STREAM_CHUNK, expected - written))
+            if not buf:
+                break
+            dst.write(buf)
+            written += len(buf)
+        dst.flush()
+        os.fsync(dst.fileno())
+    return written
 
 
 def exclusive_path(user_dir, filename):
@@ -281,62 +350,62 @@ def exclusive_path(user_dir, filename):
         counter += 1
 
 
-def merge_chunks(username, file_id, original_filename, total_chunks):
-    """按序号合并分片到最终文件，返回 (文件名, 校验码)。分片不齐全抛 ValueError"""
-    chunk_dir = get_chunk_dir(username, file_id)
-    user_dir = get_user_files_dir(username)
+def finalize_upload(username, file_id, original_filename, total_chunks):
+    """校验片齐全后把 data.bin 改名成最终文件，返回最终文件名。不齐/损坏抛 ValueError。
+    meta 在锁内确认齐全，改名是一次 os.replace（不再逐片复制，省掉一整轮读写）"""
+    upload_dir = upload_dir_path(username, file_id)
+    if not os.path.isdir(upload_dir):
+        raise ValueError("没有可合并的上传数据")
 
-    # 按序号排序并校验齐全（0..total-1 无缺失）：缺片合并会产出被截断的"完整文件"
-    # 只认 chunk_*：目录里还有首片时落的 meta.json，混进来会让 basename.split("_")[1] 炸 IndexError
-    chunk_files = sorted(
-        glob.glob(os.path.join(chunk_dir, "chunk_*")),
-        key=lambda x: int(os.path.basename(x).split("_")[1])
-    )
-    indices = [int(os.path.basename(x).split("_")[1]) for x in chunk_files]
-    if indices != list(range(total_chunks)):
-        raise ValueError(f"分片不齐全: 期望 {total_chunks} 片，实收 {len(indices)} 片")
+    with upload_lock(username, file_id):
+        meta = read_upload_meta(upload_dir)
+        if meta is None:
+            raise ValueError("上传元信息缺失，无法合并")
+        file_size = meta.get("size")
+        if not isinstance(file_size, int) or file_size < 0:
+            raise ValueError("上传元信息损坏")
+        # 偏移是按当前 CHUNK_SIZE 算的，分片大小变了就不能拿旧 data.bin 续
+        if meta.get("chunk_size") != CHUNK_SIZE:
+            raise ValueError("分片大小与服务端当前配置不一致，请重新上传")
 
-    # 合并时顺带算出整文件哈希，不用再读一遍磁盘。
-    # 同名并发抢先时 open('xb') 抛 FileExistsError：分片完好，重挑候选名再试，
-    # 不把这次上传丢掉；走到通用 except 的一定是 open 成功后的写入失败，
-    # os.remove 删的只会是自己创建的半成品
-    hasher = hashlib.new(HASH_ALGO)
-    while True:
-        file_path = exclusive_path(user_dir, original_filename)
+        expected_total = 1 if file_size == 0 else (file_size + CHUNK_SIZE - 1) // CHUNK_SIZE
+        if total_chunks != expected_total:
+            raise ValueError(f"分片数量不符: 文件大小 {file_size} 应为 {expected_total} 片，收到 {total_chunks}")
+        wanted = [expected_chunk_size(i, file_size) for i in range(total_chunks)]
+        received = meta.get("received") or {}
+        missing = [i for i, size in enumerate(wanted) if received.get(str(i)) != size]
+        if missing:
+            raise ValueError(f"分片不齐全: 缺 {len(missing)} 片（首个缺第 {missing[0]} 片）")
+
+        data_path = os.path.join(upload_dir, UPLOAD_DATA)
         try:
-            with open(file_path, 'xb') as dst:
-                writer = HashingWriter(dst, hasher)
-                for chunk_file in chunk_files:
-                    with open(chunk_file, 'rb') as src:
-                        shutil.copyfileobj(src, writer, STREAM_CHUNK)
-            break
-        except FileExistsError:
-            continue
-        except Exception:
-            # 合并失败：清掉半成品与分片，避免留下损坏文件或孤儿分片
+            data_size = os.path.getsize(data_path)
+        except OSError:
+            raise ValueError("上传临时文件不存在")
+        if data_size != file_size:
+            raise ValueError(f"临时文件大小不符: 期望 {file_size}，实际 {data_size}")
+
+        # 先 open('xb') 占名再 replace：并发同名时只覆盖自己刚占下的那个路径
+        user_dir = get_user_files_dir(username)
+        while True:
+            final_path = exclusive_path(user_dir, original_filename)
             try:
-                os.remove(file_path)
+                open(final_path, "xb").close()
+                break
+            except FileExistsError:
+                continue
+        try:
+            os.replace(data_path, final_path)
+        except Exception:
+            try:
+                os.remove(final_path)
             except OSError:
                 pass
-            cleanup_chunks(username, file_id)
             raise
+        final_name = os.path.basename(final_path)
 
-    final_name = os.path.basename(file_path)
-    # 清理分片
-    cleanup_chunks(username, file_id)
-    return final_name, hasher.hexdigest()
-
-
-class HashingWriter:
-    """边写边算哈希的 writer，直接喂给 shutil.copyfileobj"""
-
-    def __init__(self, fp, hasher):
-        self.fp = fp
-        self.hasher = hasher
-
-    def write(self, data):
-        self.hasher.update(data)
-        return self.fp.write(data)
+    cleanup_upload(username, file_id)
+    return final_name
 
 
 def hashes_path(user_dir):
@@ -475,56 +544,56 @@ def reconcile_hashes():
     )
 
 
-def sweep_stale_chunks(max_age_hours=24):
-    """清理残留的分片目录（上传中断/取消的孤儿）。以目录内最新文件的 mtime 判断，
-    防止误删仍在进行中的上传——活跃上传会持续写入新分片"""
+def sweep_stale_uploads(max_age_hours=24):
+    """清理残留的上传临时目录（中断/取消的孤儿）。以目录内最新文件的 mtime 判断，
+    防止误删仍在进行中的上传——活跃上传会持续 fsync data.bin 并更新 meta"""
     if not os.path.isdir(FILES_DIR):
         return
     cutoff = time.time() - max_age_hours * 3600
     removed = 0
     for username in os.listdir(FILES_DIR):
-        chunks_root = os.path.join(FILES_DIR, username, ".chunks")
-        if not os.path.isdir(chunks_root):
+        uploads_root = os.path.join(FILES_DIR, username, UPLOAD_TMP)
+        if not os.path.isdir(uploads_root):
             continue
-        for file_id in os.listdir(chunks_root):
-            chunk_dir = os.path.join(chunks_root, file_id)
-            if not os.path.isdir(chunk_dir):
+        for file_id in os.listdir(uploads_root):
+            upload_dir = os.path.join(uploads_root, file_id)
+            if not os.path.isdir(upload_dir):
                 continue
             try:
-                entries = os.listdir(chunk_dir)
+                entries = os.listdir(upload_dir)
                 newest = max(
-                    (os.path.getmtime(os.path.join(chunk_dir, n)) for n in entries),
-                    default=os.path.getmtime(chunk_dir)
+                    (os.path.getmtime(os.path.join(upload_dir, n)) for n in entries),
+                    default=os.path.getmtime(upload_dir)
                 )
             except OSError:
                 continue
             if newest < cutoff:
-                chunk_names = [n for n in entries if n.startswith("chunk_")]
+                meta = read_upload_meta(upload_dir) or {}
+                received = meta.get("received") or {}
                 try:
-                    total_bytes = sum(os.path.getsize(os.path.join(chunk_dir, n)) for n in chunk_names)
-                except OSError as e:
-                    log.warning("分片大小统计失败（按 ? 处理）: %s: %s", chunk_dir, e)
-                    total_bytes = -1
+                    received_bytes = os.path.getsize(os.path.join(upload_dir, UPLOAD_DATA))
+                except OSError:
+                    received_bytes = -1
                 log.info(
-                    "清理未完成上传: user=%s file_id=%s file=%s 分片数=%d 已收=%s 最后写入=%s",
-                    username, file_id, read_chunk_filename(chunk_dir), len(chunk_names),
-                    human_size(total_bytes) if total_bytes >= 0 else "?",
+                    "清理未完成上传: user=%s file_id=%s file=%s 已收分片=%d 已收=%s 最后写入=%s",
+                    username, file_id, meta.get("filename", "?"), len(received),
+                    human_size(received_bytes) if received_bytes >= 0 else "?",
                     time.strftime("%Y-%m-%d %H:%M", time.localtime(newest))
                 )
-                shutil.rmtree(chunk_dir, ignore_errors=True)
+                shutil.rmtree(upload_dir, ignore_errors=True)
                 removed += 1
     if removed:
-        log.info("清理过期分片目录: %d 个 (阈值 %d 小时)", removed, max_age_hours)
+        log.info("清理过期上传临时目录: %d 个 (阈值 %d 小时)", removed, max_age_hours)
 
 
 def start_hash_reconcile():
-    """后台线程做启动维护：清扫过期分片 + 校验码对账，不拖慢启动
+    """后台线程做启动维护：清扫过期上传 + 校验码对账，不拖慢启动
     （对账按大小+修改时间跳过没变的文件，重启基本不耗时）"""
     def _maintenance():
         try:
-            sweep_stale_chunks()
+            sweep_stale_uploads()
         except Exception:
-            log.exception("分片目录清扫失败")
+            log.exception("上传临时目录清扫失败")
         reconcile_hashes()
     threading.Thread(target=_maintenance, name="startup-maintenance", daemon=True).start()
 
@@ -600,7 +669,7 @@ def _request_end(resp):
         resp.headers["Cache-Control"] = "no-cache"
     elif request.path.startswith("/api/") and request.path not in ("/api/download", "/api/download/chunk"):
         resp.headers["Cache-Control"] = "no-store"
-    # 分片级请求量大（30GB ≈ 960 条），降为 DEBUG；关键事件（完成/合并/中断）仍为 INFO
+    # 分片级请求量大（30GB ≈ 960 条），降为 DEBUG；关键事件（完成/取消/中断）仍为 INFO
     log_fn = log.debug if request.path in ("/api/upload/chunk", "/api/download/chunk") else log.info
     log_fn(
         "%s %s %s -> %s %s %.2fs%s",
@@ -724,13 +793,14 @@ def file_hash():
 
 @app.route('/api/upload/chunk', methods=['POST'])
 def upload_chunk():
-    """接收单个分片。裸 body 直写磁盘：不解析 multipart、不落临时文件，
-    每字节省一次临时文件写+读（实测 multipart 路径分片阶段仅 ~102MB/s）"""
+    """接收单个分片，按 index*CHUNK_SIZE 偏移写进同一个 data.bin。
+    数据写在锁外（4 路真正并行），只有 meta.json 的读改写被同一 file_id 的锁串行化"""
     try:
-        # username 走 query（可能含中文，请求头只允许 latin-1）；file_id/index 为 ASCII 走头
+        # username 走 query（可能含中文，请求头只允许 latin-1）；file_id/index/size 为 ASCII 走头
         username = normalize_username(request.args.get('username', 'default'))
         file_id = request.headers.get('X-File-Id', '')
         chunk_index = request.headers.get('X-Chunk-Index', '0')
+        file_size_raw = request.headers.get('X-File-Size', '')
         # 原文件名也只进 query，且仅用于日志与 meta.json，绝不参与拼路径
         display_name = safe_filename(request.args.get('filename', '')) or "?"
 
@@ -738,30 +808,55 @@ def upload_chunk():
             return bad_request("参数不合法")
         try:
             idx = int(chunk_index)
-            if idx < 0:
+            file_size = int(file_size_raw)
+            if idx < 0 or file_size < 0:
                 raise ValueError
         except (TypeError, ValueError):
-            return bad_request("chunk_index 不合法")
+            return bad_request("chunk_index 或文件大小不合法")
+        if file_size > app.config['MAX_CONTENT_LENGTH']:
+            return bad_request("文件大小超出上限")
+        expected = expected_chunk_size(idx, file_size)
+        if expected is None:
+            return bad_request("chunk_index 超出文件大小")
 
-        chunk_dir = get_chunk_dir(username, file_id)
-        chunk_path = os.path.join(chunk_dir, f"chunk_{idx:06d}")
+        upload_dir = get_upload_dir(username, file_id)
 
-        # 直接从请求流写盘
-        with open(chunk_path, 'wb') as dst:
-            while True:
-                buf = request.stream.read(STREAM_CHUNK)
-                if not buf:
-                    break
-                dst.write(buf)
+        # 认领：建 meta / 判重都在锁内；同片重复写直接回 already，不再覆盖一遍
+        with upload_lock(username, file_id):
+            meta = read_upload_meta(upload_dir)
+            if meta is None:
+                meta = {
+                    "filename": display_name, "size": file_size, "chunk_size": CHUNK_SIZE,
+                    "received": {}, "started": time.time(),
+                }
+                write_upload_meta(upload_dir, meta)
+                log.info("上传开始: user=%s file=%s file_id=%s size=%s",
+                         username, display_name, file_id, human_size(file_size))
+            elif meta.get("size") != file_size or meta.get("chunk_size") != CHUNK_SIZE:
+                return bad_request("文件大小或分片大小与本次上传记录不一致")
+            if (meta.get("received") or {}).get(str(idx)) == expected:
+                log.debug("分片已收，跳过写入: user=%s file_id=%s index=%d", username, file_id, idx)
+                return jsonify({"success": True, "chunk_index": idx, "already": True})
 
-        # 首片落盘即记「上传开始」+ meta.json：只有开始没有合并完成的 file_id 就是中断签名
-        if idx == 0:
-            meta_path = os.path.join(chunk_dir, CHUNK_META)
-            if not os.path.exists(meta_path):
-                with open(meta_path, "w", encoding="utf-8") as f:
-                    json.dump({"filename": display_name, "started": time.time()}, f, ensure_ascii=False)
-                log.info("上传开始: user=%s file=%s file_id=%s", username, display_name, file_id)
+        written = write_chunk_at(upload_dir, idx, request.stream, expected)
+        if written != expected:
+            log.warning("分片大小不符(rejected): user=%s file_id=%s index=%d 期望=%d 实收=%d",
+                        username, file_id, idx, expected, written)
+            return jsonify({"success": False, "error": f"分片大小不符: 期望 {expected}，实收 {written}"}), 400
 
+        with upload_lock(username, file_id):
+            if not os.path.isdir(upload_dir):
+                return jsonify({"success": False, "error": "上传已取消"}), 400
+            meta = read_upload_meta(upload_dir) or {
+                "filename": display_name, "size": file_size, "chunk_size": CHUNK_SIZE,
+                "received": {}, "started": time.time(),
+            }
+            meta.setdefault("received", {})[str(idx)] = written
+            meta["updated"] = time.time()
+            write_upload_meta(upload_dir, meta)
+
+        log.debug("分片完成: user=%s file_id=%s index=%d bytes=%s",
+                  username, file_id, idx, human_size(written))
         return jsonify({"success": True, "chunk_index": idx})
     except Exception:
         log.exception("分片上传失败: %s", request.full_path.rstrip("?"))
@@ -770,7 +865,7 @@ def upload_chunk():
 
 @app.route('/api/upload/merge', methods=['POST'])
 def upload_merge():
-    """合并分片为最终文件"""
+    """校验齐全后把临时文件改名成最终文件（不再逐片复制合并）"""
     try:
         started = time.monotonic()
         data = request.json
@@ -785,62 +880,67 @@ def upload_merge():
         if not isinstance(total_chunks, int) or not (1 <= total_chunks <= 4096):
             return bad_request("total_chunks 缺失或超出范围")
 
-        log.info("开始合并分片: user=%s file=%s file_id=%s", username, original_filename, file_id)
+        log.info("开始完成上传: user=%s file=%s file_id=%s", username, original_filename, file_id)
         user_dir = get_user_files_dir(username)
         try:
-            final_name, digest = merge_chunks(username, file_id, original_filename, total_chunks)
+            final_name = finalize_upload(username, file_id, original_filename, total_chunks)
         except ValueError as e:
-            cleanup_chunks(username, file_id)
-            log.warning("合并被拒(分片不齐): user=%s file=%s file_id=%s: %s", username, original_filename, file_id, e)
+            cleanup_upload(username, file_id)
+            log.warning("完成上传被拒(分片不齐): user=%s file=%s file_id=%s: %s",
+                        username, original_filename, file_id, e)
             return bad_request(str(e))
         final_size = os.path.getsize(os.path.join(user_dir, final_name))
-        record_hash(user_dir, final_name, digest)
+        enqueue_hash(user_dir, final_name)   # 哈希转后台算，不占这次上传的等待时间
         log.info(
-            "合并完成: user=%s file=%s size=%s %s=%s 耗时=%.2fs",
-            username, final_name, human_size(final_size), HASH_ALGO, digest, time.monotonic() - started
+            "上传完成: user=%s file=%s size=%s 耗时=%.2fs (校验码转后台计算)",
+            username, final_name, human_size(final_size), time.monotonic() - started
         )
-        return jsonify({"success": True, "filename": final_name, HASH_ALGO: digest})
+        return jsonify({"success": True, "filename": final_name, HASH_ALGO: None, "hash_pending": True})
     except Exception:
-        log.exception("合并分片失败: %s", request.full_path.rstrip("?"))
-        return jsonify({"success": False, "error": "合并失败，详情见服务端日志"})
+        log.exception("完成上传失败: %s", request.full_path.rstrip("?"))
+        return jsonify({"success": False, "error": "完成上传失败，详情见服务端日志"})
 
 
 @app.route('/api/upload/status', methods=['GET'])
 def upload_status():
-    """断点续传：返回该 file_id 已收到的分片（前端核对大小后跳过合格片，只补缺的）"""
+    """断点续传：返回 meta.json 里已收的分片（前端核对大小后只补缺的）"""
     username = normalize_username(request.args.get('username', 'default'))
     file_id = request.args.get('file_id', '')
     if username is None or not _FILE_ID_RE.match(file_id or ''):
         return bad_request("参数不合法")
-    chunk_dir = chunk_dir_path(username, file_id)
+    meta = read_upload_meta(upload_dir_path(username, file_id)) or {}
     received = []
-    for path in glob.glob(os.path.join(chunk_dir, "chunk_*")):
+    for key, size in (meta.get("received") or {}).items():
         try:
-            idx = int(os.path.basename(path).split("_")[1])
-            received.append({"index": idx, "size": os.path.getsize(path)})
-        except (OSError, ValueError, IndexError):
+            idx = int(key)
+        except (TypeError, ValueError):
             continue
+        if isinstance(size, int) and size >= 0:
+            received.append({"index": idx, "size": size})
     received.sort(key=lambda x: x["index"])
-    return jsonify({"success": True, "received": received})
+    return jsonify({
+        "success": True, "received": received,
+        "size": meta.get("size"), "chunk_size": meta.get("chunk_size"),
+    })
 
 
 @app.route('/api/upload/abort', methods=['POST'])
 def upload_abort():
-    """取消上传：丢弃该 file_id 的全部分片（前端取消按钮调用）"""
+    """取消上传：丢弃该 file_id 的临时目录（前端取消按钮调用）"""
     try:
         data = request.json
         username = normalize_username(data.get('username', 'default'))
         file_id = data.get('file_id', '')
         if username is None or not _FILE_ID_RE.match(file_id or ''):
             return bad_request("参数不合法")
-        chunk_dir = chunk_dir_path(username, file_id)
-        file_name = read_chunk_filename(chunk_dir)
-        cleanup_chunks(username, file_id)
-        log.info("上传已取消，清理分片: user=%s file=%s file_id=%s", username, file_name, file_id)
+        meta = read_upload_meta(upload_dir_path(username, file_id)) or {}
+        cleanup_upload(username, file_id)
+        log.info("上传已取消，清理临时目录: user=%s file=%s file_id=%s",
+                 username, meta.get("filename", "?"), file_id)
         return jsonify({"success": True})
     except Exception:
-        log.exception("取消上传清理分片失败: %s", request.full_path.rstrip("?"))
-        return jsonify({"success": False, "error": "清理分片失败"}), 500
+        log.exception("取消上传清理失败: %s", request.full_path.rstrip("?"))
+        return jsonify({"success": False, "error": "清理失败"}), 500
 
 
 @app.route('/api/download/chunk', methods=['GET'])
@@ -850,11 +950,13 @@ def download_chunk():
     filename = safe_filename(request.args.get('filename', ''))
     if username is None or filename is None:
         return bad_request("参数不合法")
+    token = download_token()
     user_dir = get_user_files_dir(username)
     file_path = os.path.join(user_dir, filename)
 
     if not os.path.exists(file_path):
-        log.warning("下载失败(文件不存在): user=%s file=%s from=%s", username, filename, request.remote_addr)
+        log.warning("下载失败(文件不存在): user=%s file=%s token=%s from=%s",
+                    username, filename, token, request.remote_addr)
         return jsonify({"error": "文件不存在"}), 404
 
     file_size = os.path.getsize(file_path)
@@ -862,7 +964,8 @@ def download_chunk():
 
     if not range_header:
         # 无 Range 头则返回整个文件（兜底）
-        log.info("整文件下载: user=%s file=%s size=%s from=%s", username, filename, human_size(file_size), request.remote_addr)
+        log.info("整文件下载: user=%s file=%s size=%s token=%s from=%s",
+                 username, filename, human_size(file_size), token, request.remote_addr)
         resp = send_file(
             file_path,
             as_attachment=True,
@@ -895,8 +998,8 @@ def download_chunk():
 
     if start < 0 or start >= file_size or start > end:
         log.warning(
-            "下载越界(416): user=%s file=%s size=%s Range=%s from=%s",
-            username, filename, human_size(file_size), range_header, request.remote_addr
+            "下载越界(416): user=%s file=%s size=%s Range=%s token=%s from=%s",
+            username, filename, human_size(file_size), range_header, token, request.remote_addr
         )
         return Response(status=416)
 
@@ -926,15 +1029,15 @@ def download_chunk():
             if sent < length:
                 # 客户端提前断开（关页面/内存不足导致中止）会在这里暴露出来
                 log.warning(
-                    "下载中断: user=%s file=%s start=%d 已发送=%s/期望=%s from=%s",
-                    username, filename, start, human_size(sent), human_size(length), client_ip
+                    "下载中断: user=%s file=%s start=%d 已发送=%s/期望=%s token=%s from=%s",
+                    username, filename, start, human_size(sent), human_size(length), token, client_ip
                 )
             else:
                 # after_request 记不到响应体耗时（0.0x s），真吞吐在这里记
                 log.info(
-                    "下载完成: user=%s file=%s start=%d 已发送=%s 耗时=%.2fs 均速=%.1fMB/s from=%s",
+                    "下载完成: user=%s file=%s start=%d 已发送=%s 耗时=%.2fs 均速=%.1fMB/s token=%s from=%s",
                     username, filename, start, human_size(sent), elapsed,
-                    sent / 1048576 / elapsed if elapsed > 0 else 0, client_ip
+                    sent / 1048576 / elapsed if elapsed > 0 else 0, token, client_ip
                 )
 
     resp = Response(generate(), status=206, mimetype='application/octet-stream')
@@ -981,7 +1084,7 @@ def list_files():
     result = []
     for name in os.listdir(user_dir):
         full = os.path.join(user_dir, name)
-        # 跳过分片临时目录、哈希记录等隐藏文件
+        # 跳过上传临时目录、哈希记录等隐藏文件
         if name.startswith('.'):
             continue
         if os.path.isfile(full):
@@ -1001,12 +1104,20 @@ def list_files():
 
 @app.route('/api/download', methods=['GET'])
 def download_file():
-    """下载文件"""
+    """下载文件（>1GB 交给浏览器下载管理器；每次请求都记 ip / 用户名 / token）"""
     username = normalize_username(request.args.get('username', 'default'))
     filename = safe_filename(request.args.get('filename', ''))
     if username is None or filename is None:
         return bad_request("参数不合法")
+    token = download_token()
     user_dir = get_user_files_dir(username)
+    file_path = os.path.join(user_dir, filename)
+    if not os.path.exists(file_path):
+        log.warning("下载失败(文件不存在): user=%s file=%s token=%s from=%s",
+                    username, filename, token, request.remote_addr)
+        return jsonify({"error": "文件不存在"}), 404
+    log.info("整文件下载(浏览器): user=%s file=%s size=%s token=%s from=%s",
+             username, filename, human_size(os.path.getsize(file_path)), token, request.remote_addr)
     return send_from_directory(user_dir, filename, as_attachment=True)
 
 

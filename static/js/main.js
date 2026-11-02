@@ -33,10 +33,6 @@ const ctx = {
         listeners.boardLoad.forEach(cb => cb());
     },
 
-    logout() {
-        ctx.setUsername(null);
-    },
-
     refreshFiles() { listeners.filesRefresh.forEach(cb => cb()); },
     startDownload(cell, filename) { download.startDownload(cell, filename); },
 

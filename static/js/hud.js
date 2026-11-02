@@ -1,4 +1,4 @@
-/* hud.js — 顶栏：访问地址复制、磁盘剩余、用户头像弹层（切换 / 记住我 / 退出） */
+/* hud.js — 顶栏：访问地址复制、磁盘剩余、用户头像弹层（切换） */
 
 import { api, LOW_DISK_BYTES, shareOrigin } from './api.js';
 import { formatSize } from './format.js';
@@ -6,17 +6,36 @@ import { toast, copyText, openModal, closeModal, closeOnBackdrop } from './ui.js
 import qrcode from './vendor/qrcode.js';
 
 const STORAGE_KEY = 'clipboard_last_user';
+const REMEMBER_MS = 72 * 60 * 60 * 1000;   // 记住用户名 72 小时
 
+/** 只在登录 / 切换用户时写入；自动进入不续期，满 72h 须重新登录 */
 export function rememberUser(username) {
-    localStorage.setItem(STORAGE_KEY, username);
+    const record = { u: username, exp: Date.now() + REMEMBER_MS };
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(record)); } catch (e) { /* 隐私模式写不进去 */ }
 }
 
-export function forgetUser() {
-    localStorage.removeItem(STORAGE_KEY);
-}
-
+/** 读记住的用户：过期即删；旧版裸用户名迁成 72h 记录 */
 export function rememberedUser() {
-    return localStorage.getItem(STORAGE_KEY);
+    let raw = null;
+    try { raw = localStorage.getItem(STORAGE_KEY); } catch (e) { return null; }
+    if (!raw) return null;
+
+    let record = null;
+    try { record = JSON.parse(raw); } catch (e) { /* 旧格式是裸用户名 */ }
+    if (record && typeof record === 'object' && typeof record.u === 'string') {
+        if (record.u && Number(record.exp) > Date.now()) return record.u;
+        forgetRecord();
+        return null;
+    }
+
+    const legacy = raw.trim();
+    if (!/^[\w-]{1,32}$/.test(legacy)) { forgetRecord(); return null; }
+    rememberUser(legacy);
+    return legacy;
+}
+
+function forgetRecord() {
+    try { localStorage.removeItem(STORAGE_KEY); } catch (e) { /* 忽略 */ }
 }
 
 export function init(ctx) {
@@ -29,7 +48,6 @@ export function init(ctx) {
     const avatar = document.getElementById('user-avatar');
     const pop = document.getElementById('user-pop');
     const popInput = document.getElementById('pop-input');
-    const popRemember = document.getElementById('pop-remember');
 
     shareOrigin().then(origin => { hostText.textContent = new URL(origin).host; });
 
@@ -99,7 +117,6 @@ export function init(ctx) {
         if (open) {
             popInput.value = '';
             popInput.placeholder = ctx.getUsername() || 'default';
-            popRemember.checked = rememberedUser() !== null;
             popInput.focus();
         }
     }
@@ -112,18 +129,13 @@ export function init(ctx) {
 
     function applySwitch() {
         const username = popInput.value.trim() || 'default';
-        if (popRemember.checked) rememberUser(username);
-        else forgetUser();
+        rememberUser(username);
         setOpen(false);
         ctx.setUsername(username);
     }
 
     document.getElementById('pop-ok').addEventListener('click', applySwitch);
     popInput.addEventListener('keydown', e => { if (e.key === 'Enter') applySwitch(); });
-    document.getElementById('pop-logout').addEventListener('click', () => {
-        setOpen(false);
-        ctx.logout();
-    });
 
     ctx.onUserChange(username => {
         if (!username) {

@@ -188,9 +188,6 @@ body[data-stage="app"] #login-gate .backdrop { opacity: 0; }
 #login-gate .input-wrap input::placeholder { color: var(--ink-faint); }
 #login-gate .input-wrap:focus-within { border-color: transparent; box-shadow: 0 0 0 2px var(--qfs-ring); }
 
-/* 记住我：勾选框本体是 ui.css 的 .qcheck 组件，这里只管它在卡片里的位置 */
-#login-gate .remember { margin-top: 14px; }
-
 #login-gate .enter-btn {
   position: relative; margin-top: 20px; width: 100%; height: 48px;
   display: flex; align-items: center; justify-content: center; gap: 10px;
@@ -216,13 +213,6 @@ body[data-stage="app"] #login-gate .backdrop { opacity: 0; }
   gap: 10px; font-size: 12px; letter-spacing: .08em; color: var(--ink-faint);
   animation: lbSoftIn 420ms cubic-bezier(.3,0,0,1) 680ms backwards;
 }
-#login-gate .card-clear {
-  border: 0; padding: 0; background: none; cursor: pointer;
-  font-size: 12px; letter-spacing: .08em; color: var(--ink-faint);
-  text-decoration: underline; text-underline-offset: 3px;
-}
-#login-gate .card-clear:hover { color: var(--dusk-cream); }
-#login-gate .card-clear[hidden] { display: none; }
 
 #login-gate .site-foot {
   position: relative; z-index: 1; padding: 0 24px 24px;
