@@ -4,14 +4,15 @@ Gunicorn 配置文件
 使用方法: gunicorn -c gunicorn.conf.py http_messages_share:app
 """
 
-import multiprocessing
 import socket
 
 # === 绑定地址 ===
 bind = "0.0.0.0:5000"
 
 # === 工作进程 ===
-workers = min(multiprocessing.cpu_count() * 2 + 1, 8)
+# 必须单进程：后台哈希线程在 import 时启动，上传 meta 与 .hashes.json 靠进程内锁，
+# 多 worker 会变成"没人消费哈希队列 + 锁跨进程失效"；并发由 gevent greenlet 承担
+workers = 1
 worker_class = "gevent"
 worker_connections = 1000
 max_requests = 5000
@@ -64,8 +65,8 @@ loglevel = "info"
 access_log_format = '%(h)s %(l)s %(u)s %(t)s "%(r)s" %(s)s %(b)s "%(f)s" "%(a)s" %(L)s'
 
 # === 进程管理 ===
-# 预加载应用代码（节省内存，但要求应用线程安全）
-preload_app = True
+# 不能预加载：哈希线程必须活在真正处理请求的 worker 进程里
+preload_app = False
 
 # 以 demon 模式运行（后台运行），Windows 不支持
 daemon = False

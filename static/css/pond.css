@@ -8,7 +8,8 @@
 .bg-layer > img {
   position: absolute; inset: 0; width: 100%; height: 100%;
   object-fit: cover;
-  animation: pondDrift 90s ease-in-out infinite alternate;
+  /* 固定 1.04 倍构图：原先的 90s 缩放漂移会让不同标签停在不同帧，看起来比例不一 */
+  transform: scale(1.04);
 }
 .bg-mist {
   position: absolute; inset: 0;
@@ -19,10 +20,6 @@
   position: absolute; inset: 0;
   background: radial-gradient(70% 70% at 50% 42%, transparent 52%, rgba(6,16,20,.5) 100%);
   transition: opacity .62s ease;
-}
-@keyframes pondDrift {
-  from { transform: scale(1.08) translate(-1%,-1%); }
-  to   { transform: scale(1.02) translate(1%,1%); }
 }
 
 /* 浮尘：DOM 顺序必须是 img(1) / mist(2) / vignette(3) / mote(4..13) */

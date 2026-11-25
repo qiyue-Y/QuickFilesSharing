@@ -72,6 +72,7 @@ for f in static/js/*.js; do node --check "$f" || echo "FAIL $f"; done
 .venv/Scripts/python.exe tools/check_dead_css.py
 
 # Linux: gunicorn -c gunicorn.conf.py http_messages_share:app
+# 配置固定单 worker + 不预加载（哈希线程/进程内锁的要求，理由见 conf 注释），勿调高
 ```
 
 上面三条就是 `.github/workflows/ci.yml` 的全部内容（2026-10-26 加入，push / PR 触发，不装依赖、不启服务）。**本地命令改了要同步改 workflow**，否则线上徽章与规矩漂移；新模块（第 14 个 js）不用改它——CI 里是 `static/js/*.js` 通配。
