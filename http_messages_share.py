@@ -35,6 +35,9 @@ app.config['MAX_CONTENT_LENGTH'] = 30 * 1024 * 1024 * 1024  # 30GB max file size
 # === 调优参数 ===
 CHUNK_SIZE = 32 * 1024 * 1024       # 分片大小：32MB（前端分片）
 STREAM_CHUNK = 16 * 1024 * 1024     # 流式写入缓冲：16MB
+DOWNLOAD_READ_CHUNK = 1 * 1024 * 1024   # 下载流读块：1MB（读块越小，waitress 能囤的未发数据越少，计时越接近真实发送）
+OUTBUF_HIGH_WATERMARK = 1 * 1024 * 1024 # waitress 每连接未发送缓冲上限：默认 16MB 会把一整个 32MB 分片先囤进内存再慢慢发
+WAITRESS_FLUSH_BYTES = 512 * 1024   # waitress 有任务在跑时攒够这么多才动 socket；必须小于上一个水位，否则等待发送与发送阈值互等（实测死锁）
 SOCKET_SEND_BUF = 4 * 1024 * 1024   # Socket 发送缓冲：4MB
 SOCKET_RECV_BUF = 4 * 1024 * 1024   # Socket 接收缓冲：4MB
 
@@ -142,6 +145,74 @@ def download_token():
     """下载审计 token：浏览器会话生成后随 query 传来；手工请求没有就记 -"""
     token = (request.args.get("token") or "").strip()
     return token if _DOWNLOAD_TOKEN_RE.match(token) else "-"
+
+
+# 下载会话：分片请求彼此独立，按 (客户端 IP, token, 用户, 文件) 合成一次整文件下载，
+# 所有区间拼满才记一行汇总；超时没拼满（取消/断线）在下次请求时清掉并留一行记录
+DL_SESSION_TTL = 10 * 60
+_dl_sessions = {}
+_dl_sessions_lock = threading.Lock()
+
+
+def _dl_merge(intervals, start, end):
+    merged = []
+    for a, b in sorted(intervals + [[start, end]]):
+        if merged and a <= merged[-1][1] + 1:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    return merged
+
+
+def _dl_covered(intervals):
+    return sum(b - a + 1 for a, b in intervals)
+
+
+def _dl_prune(now):
+    for key in [k for k, s in _dl_sessions.items() if now - s["last"] > DL_SESSION_TTL]:
+        sess = _dl_sessions.pop(key)
+        log.warning(
+            "下载未完成: user=%s file=%s 已传=%s/%s 区间=%d token=%s from=%s",
+            sess["user"], sess["file"], human_size(_dl_covered(sess["intervals"])),
+            human_size(sess["size"]), len(sess["parts"]), sess["token"], sess["ip"],
+        )
+
+
+def _dl_begin(token, username, filename, size, ip, started_at):
+    """登记/复用一次下载会话；文件大小变了视为新一轮，丢掉旧进度"""
+    key = (ip, token, username, filename)
+    now = time.monotonic()
+    with _dl_sessions_lock:
+        _dl_prune(now)
+        sess = _dl_sessions.get(key)
+        if sess is None or sess["size"] != size:
+            _dl_sessions[key] = {
+                "user": username, "file": filename, "size": size,
+                "start": started_at, "last": now, "intervals": [], "parts": set(),
+                "token": token, "ip": ip,
+            }
+    return key
+
+
+def _dl_finish(key, start, end):
+    """一个分片真正发完：拼区间，凑满整个文件时记汇总并结束会话；重试的同一区间只算一次"""
+    with _dl_sessions_lock:
+        sess = _dl_sessions.get(key)
+        if sess is None:
+            return
+        now = time.monotonic()
+        sess["last"] = now
+        sess["parts"].add((start, end))
+        sess["intervals"] = _dl_merge(sess["intervals"], start, end)
+        if _dl_covered(sess["intervals"]) < sess["size"]:
+            return
+        del _dl_sessions[key]
+    elapsed = now - sess["start"]
+    log.info(
+        "文件下载完成: user=%s file=%s size=%s 分片=%d 总耗时=%.2fs 均速=%.2fMB/s token=%s from=%s",
+        sess["user"], sess["file"], human_size(sess["size"]), len(sess["parts"]), elapsed,
+        sess["size"] / 1048576 / elapsed if elapsed > 0 else 0, sess["token"], sess["ip"],
+    )
 
 
 def board_conn():
@@ -1008,6 +1079,8 @@ def download_chunk():
 
     # 生成器在请求上下文之外执行，先把日志需要的字段取出来
     client_ip = request.remote_addr
+    key = _dl_begin(token, username, filename, file_size, client_ip,
+                    getattr(g, "request_start", None) or time.monotonic())
 
     # 流式发送指定范围，使用大缓冲区
     def generate():
@@ -1018,7 +1091,7 @@ def download_chunk():
                 f.seek(start)
                 remaining = length
                 while remaining > 0:
-                    chunk = f.read(min(STREAM_CHUNK, remaining))
+                    chunk = f.read(min(DOWNLOAD_READ_CHUNK, remaining))
                     if not chunk:
                         break
                     remaining -= len(chunk)
@@ -1035,10 +1108,11 @@ def download_chunk():
             else:
                 # after_request 记不到响应体耗时（0.0x s），真吞吐在这里记
                 log.info(
-                    "下载完成: user=%s file=%s start=%d 已发送=%s 耗时=%.2fs 均速=%.1fMB/s token=%s from=%s",
+                    "分片下载完成: user=%s file=%s start=%d 已发送=%s 耗时=%.2fs 均速=%.1fMB/s token=%s from=%s",
                     username, filename, start, human_size(sent), elapsed,
                     sent / 1048576 / elapsed if elapsed > 0 else 0, token, client_ip
                 )
+                _dl_finish(key, start, end)
 
     resp = Response(generate(), status=206, mimetype='application/octet-stream')
     resp.headers['Content-Range'] = f'bytes {start}-{end}/{file_size}'
@@ -1243,7 +1317,10 @@ def run_prod_server(ip):
                 cleanup_interval=60,
                 # 调大 socket 收发缓冲以跑满带宽
                 recv_bytes=SOCKET_RECV_BUF,
-                send_bytes=SOCKET_SEND_BUF,
+                send_bytes=WAITRESS_FLUSH_BYTES,
+                # 压低未发送缓冲上限：默认 16MB 时应用线程能先把整片数据塞进内存，
+                # 计时变成"内存拷贝速度"，客户端实际还在慢速接收（见 outbuf_high_watermark 默认值）
+                outbuf_high_watermark=OUTBUF_HIGH_WATERMARK,
             )
 
             # 设置 socket 选项：增大缓冲 + 禁用 Nagle
