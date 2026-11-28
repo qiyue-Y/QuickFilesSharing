@@ -66,9 +66,48 @@ APP_DIR = (
     else os.path.dirname(os.path.abspath(__file__))
 )
 CONFIG_FILE = os.path.join(APP_DIR, "qfs-config.json")
-DEFAULT_FILES_DIR = os.path.join(APP_DIR, "files")
 
-# 留言库与日志永远跟程序走；上传文件目录可在管理台改（qfs-config.json 的 files_dir）
+
+def _default_files_dir():
+    """默认上传目录：<下载目录>/qfs。Windows 走已知文件夹（用户改过下载位置也生效），
+    拿不到就退 ~/Downloads/qfs"""
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _GUID(ctypes.Structure):
+                _fields_ = [
+                    ("Data1", wintypes.DWORD),
+                    ("Data2", wintypes.WORD),
+                    ("Data3", wintypes.WORD),
+                    ("Data4", ctypes.c_ubyte * 8),
+                ]
+
+            # FOLDERID_Downloads = {374DE290-123F-4565-9164-39C4925E467B}
+            guid = _GUID(
+                0x374DE290, 0x123F, 0x4565,
+                (ctypes.c_ubyte * 8)(0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B),
+            )
+            ptr = ctypes.c_wchar_p()
+            shell32 = ctypes.windll.shell32
+            shell32.SHGetKnownFolderPath.argtypes = [
+                ctypes.POINTER(_GUID), wintypes.DWORD, wintypes.HANDLE,
+                ctypes.POINTER(ctypes.c_wchar_p),
+            ]
+            shell32.SHGetKnownFolderPath.restype = ctypes.c_long
+            if shell32.SHGetKnownFolderPath(ctypes.byref(guid), 0, None, ctypes.byref(ptr)) == 0 and ptr.value:
+                downloads = ptr.value
+                ctypes.windll.ole32.CoTaskMemFree(ctypes.cast(ptr, ctypes.c_void_p))
+                return os.path.join(downloads, "qfs")
+        except Exception:
+            pass
+    return os.path.join(os.path.expanduser("~"), "Downloads", "qfs")
+
+
+DEFAULT_FILES_DIR = _default_files_dir()
+
+# 留言库、日志与配置永远跟程序走；上传文件目录默认在下载目录，可在管理台改（qfs-config.json 的 files_dir）
 CLIPBOARD_DIR = os.path.join(APP_DIR, "clipboards")
 BOARD_DB = os.path.join(CLIPBOARD_DIR, "messages.db")   # 共享留言板；开着库时同目录会有 -wal/-shm
 LOG_DIR = os.path.join(APP_DIR, "logs")
@@ -130,8 +169,15 @@ def load_files_dir():
             log.exception("配置的存储目录无法创建，回退默认目录: %s", target)
     elif configured is not None:
         log.warning("配置里的 files_dir 不合法（需绝对路径），回退默认目录: %r", configured)
-    os.makedirs(DEFAULT_FILES_DIR, exist_ok=True)
-    return DEFAULT_FILES_DIR
+    try:
+        os.makedirs(DEFAULT_FILES_DIR, exist_ok=True)
+        return DEFAULT_FILES_DIR
+    except OSError:
+        # 下载目录被重定向到不可写位置等：退程序目录，至少别让服务起不来
+        log.exception("默认目录不可用，回退程序目录: %s", DEFAULT_FILES_DIR)
+        fallback = os.path.join(APP_DIR, "files")
+        os.makedirs(fallback, exist_ok=True)
+        return fallback
 
 
 def save_files_dir(path):
@@ -1557,6 +1603,7 @@ def get_primary_lan_ip():
 def open_browser_when_ready(url):
     """延迟 1 秒在服务器本机打开浏览器（等监听就绪），失败静默"""
     if os.environ.get("QFS_NO_BROWSER") == "1":
+        log.info("已跳过自动打开浏览器: %s", url)
         return
     def _open():
         try:
@@ -1568,6 +1615,13 @@ def open_browser_when_ready(url):
     t.start()
 
 
+def browser_start_url():
+    """打包后双击先进管理台（主机要配目录）；开发态仍进主站"""
+    if getattr(sys, "frozen", False):
+        return "http://localhost:5000/admin"
+    return "http://localhost:5000"
+
+
 def run_dev_server(ip):
     """开发服务器 (Werkzeug) — 仅限本地测试"""
     log.warning("使用开发服务器 (Werkzeug)，仅适合本地测试")
@@ -1575,7 +1629,7 @@ def run_dev_server(ip):
     print("  生产环境请使用:")
     print("    Linux:   gunicorn -c gunicorn.conf.py http_messages_share:app")
     print("=" * 60)
-    open_browser_when_ready("http://localhost:5000")
+    open_browser_when_ready(browser_start_url())
     app.run(debug=False, host='0.0.0.0', port=5000)
 
 
@@ -1637,7 +1691,7 @@ def run_prod_server(ip):
 
             print("  [Waitress] 正在监听 http://0.0.0.0:5000 ...")
             log.info("Waitress 启动: 0.0.0.0:5000 threads=8 存储目录=%s", os.path.abspath(FILES_DIR))
-            open_browser_when_ready("http://localhost:5000")
+            open_browser_when_ready(browser_start_url())
             server.run()
         except ImportError:
             print("  [错误] 未安装 waitress，请执行: pip install waitress")

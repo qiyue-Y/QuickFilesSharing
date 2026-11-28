@@ -4,7 +4,7 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>管理台 · QFS</title>
-    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><rect width='24' height='24' rx='5' fill='%230f232b'/><circle cx='10' cy='14.5' r='6' fill='none' stroke='%23e7c184' stroke-width='1.6'/></svg>">
+    <link rel="icon" href="/static/img/app.ico" sizes="16x16 24x24 32x32 48x48 64x64 128x128 256x256">
     <link rel="stylesheet" href="/static/css/tokens.css">
     <link rel="stylesheet" href="/static/css/ui.css">
     <link rel="stylesheet" href="/static/css/admin.css">
@@ -21,6 +21,20 @@
             <button type="button" class="qbtn sm" id="restart-btn">重启服务</button>
         </div>
     </header>
+
+    <section class="panel admin-card">
+        <div class="admin-addr-row">
+            <span class="admin-addr-label">局域网访问</span>
+            <code class="admin-addr-value" id="lan-addr">检测中…</code>
+            <button type="button" class="qbtn sm" id="copy-lan" disabled>复制</button>
+        </div>
+        <div class="admin-addr-row">
+            <span class="admin-addr-label">本机访问</span>
+            <code class="admin-addr-value" id="local-addr">-</code>
+            <button type="button" class="qbtn sm" id="copy-local">复制</button>
+        </div>
+        <p class="admin-hint">把「局域网访问」地址发给别人；管理台本身只在本机可用。</p>
+    </section>
 
     <section class="panel admin-card">
         <div class="panel-head">

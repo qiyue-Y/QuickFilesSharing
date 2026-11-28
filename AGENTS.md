@@ -9,19 +9,19 @@
 - `templates/admin.html` — 管理台页面（独立页面，不进 `main.js`；样式与脚本各自独立）
 - `static/css/` — `tokens.css`（色板/字体栈/@font-face；色相只在这里定义一次：11 个 `--rgb-*` 通道三元组是唯一的源，整色令牌由它派生 `--gold-glint: rgb(var(--rgb-gold))`，界面里带透明度一律写 `rgba(var(--rgb-gold), .55)`，**不要再落新的 `rgba(242,207,143,…)` 字面量**；例外是 E-0925-1 挂起的 14 处深墨色裸值（通道 `4,11,15`～`11,26,32`，拍板接受现状，见 `review-issues.md`），这 14 处之外不许再添加裸色值）、`pond.css`（背景层/粒子/标题渐变）、`ui.css`（topbar/panel/文件行/弹窗/toast/媒体查询）、`login.css`（登录台：拱框展品 + 宣纸登录卡，规则全部收在 `#login-gate` 作用域内；转场不用整屏遮挡层，进入/退出两个方向共用 `body[data-stage]` 驱动的一组 opacity 过渡）、`admin.css`（管理台，规则收在 `#admin-shell` 与 `.admin-*`）
 - `static/js/` — 原生 ES Module，无构建无框架（14 个模块 + `vendor/qrcode.js` 自托管 MIT 库，末尾补了 ESM 导出行），`main.js` 汇总并按 hud→files→upload→download→board→login 顺序 `init(ctx)` 初始化；`api.js` 收口 15 个接口（含 `shareOrigin()`：页面用 localhost 打开时把复制给别人的地址换成局域网 IP），`ui.js` 管 toast/复制/焦点圈定弹窗与通用确认框 `confirmDialog()`（危险操作一律用它，不用原生 confirm），`format.js` 收口格式化与文件图标，`transfer.js` 是单传输闸门，`upload.js` 是分片上传 + 整页拖放（提示层 `.drop-veil`；弹窗开着时投放不触发上传），`verify.js` 是页面内一键校验（纯 JS SHA-256 跑在 Blob URL Worker 里——非安全上下文没有 `crypto.subtle`），`board.js` 是留言板（5s 轮询 + `after` 增量 + 长留言折叠 / 删自己那条），`admin.js` 只服务 `/admin`（目录浏览 / 用户清理 / 日志尾部 / 重启），独立加载、不进 `main.js`。模块作用域里的函数不在 `window` 上，**事件一律在模块内 `addEventListener`（列表行用委托），不写内联 `onclick`**
-- `static/img/` `static/fonts/` — 睡莲池背景/画廊图 + 自托管 woff2
+- `static/img/` `static/fonts/` — 睡莲池背景/画廊图、`app.ico`（多尺寸应用图标，favicon 与 exe 共用）+ 自托管 woff2
 - `files/<用户名>/` — 用户文件；`.uploads/<file_id>/` 上传临时目录（`data.bin` 是 4 路按片偏移写入的同一文件，`meta.json` 记录文件名/大小/已收分片，逐片 fsync 后原子更新；完成后 `os.replace` 改名进用户目录，启动清扫 mtime>24h，逐条记日志）；`.hashes.json` 哈希记录
 - `clipboards/messages.db` — 留言板（SQLite，标准库 `sqlite3`，WAL）。全员共享一块板，页面只展示最近 5 条（`BOARD_VISIBLE`），更早的留在库里。**代码不读旧的 `clipboards/<user>.txt`**（旧文件已改名 `.migrated` 留在原地，内容不在当前数据库里、仅此一份；别再往启动流程里加兼容迁移）
 - `logs/app.log` — 运行日志（20MB×5 滚动）
-- `qfs-config.json` — 管理台写的运行配置（只含 `files_dir`，已 gitignore；不存在就用 `APP_DIR/files`）。程序目录 `APP_DIR` 开发时 = py 所在目录，打包（`sys.frozen`）= exe 所在目录
+- `qfs-config.json` — 管理台写的运行配置（只含 `files_dir`，已 gitignore；不存在就用 `<下载目录>/qfs`，Windows 取已知文件夹、拿不到退 `~/Downloads/qfs`）。程序目录 `APP_DIR` 开发时 = py 所在目录，打包（`sys.frozen`）= exe 所在目录
 - `review-issues.md` — **三块**：状态总表（每个编号一行：状态/重要性/详情在哪）→ 已完结表（一行一条，详情在 `docs/`）→ 待实施正文（四要素，代码缺陷类未完成事项的详细来源）。**改敏感区域前先读**；一件事做完 = 正文删掉 + `docs/` 当天写记录 + 两张表各加一行。**影响力 / 试用手续类待办不写在这里**，收在 `docs/todo.md`，本文件状态总表只留一行指针（2026-10-26 用户指定的分工）
 - `review-p2.md` — P2 报备清单：评审判定"理论风险、不修"的项（分级规矩见「代码评审分级」）。路过顺带消除时从本文件删除并在归档记一笔
 - `design-archive/` — 前端样式归档留存（demo-v1/v2/v3 竞稿 + qfs-waterlilies 定稿，~14MB 纯静态页面与参考图，不参与运行时；2026-09-26 由根目录合并入库）。`.gitattributes` 已把它标成 `linguist-documentation`，否则 GitHub 按体积把整个仓库的语言显示成 HTML（竞稿 HTML 0.21MB > 后端 Python 0.05MB）
-- `assets/` — README 用的界面截图 `login.jpg` / `main.jpg`（1920 宽 JPEG，2 倍像素密度截取；**图内文件与留言全是演示数据**，不参与运行时）
+- `assets/` — README 用的界面截图 `login.jpg` / `main.jpg`（1920 宽 JPEG，2 倍像素密度截取；**图内文件与留言全是演示数据**，不参与运行时）；应用图标源 `app-icon.svg`（主版）/ `app-icon-flat.svg`（小尺寸纯色版）/ `app-icon-16.svg`（16px 两片版）
 - `docs/<日期>.md` — 改动记录归档（见下节），如 `docs/2026-09-19.md`
 - `docs/todo.md` — 影响力待办（`A-1026-*`）：让别人搜得到、看得懂、试得快的事项 + 同类项目借鉴清单（quickshare、b0pass）。做完一条就删正文、进当天归档，并在 `review-issues.md` 状态总表改状态
 - `.github/workflows/ci.yml` — 三条检查的线上副本（见「常用命令」）：push 与 PR 时跑 `py_compile` + `static/js/*.js` 通配 `node --check` + 死 CSS。本地检查命令改了要同步改它；README 顶部徽章指向它
-- `tools/` — 仓库内的开发辅助脚本（不参与运行时），目前只有 `check_dead_css.py`（扫 `templates/*.html` 与 `static/js/*.js`；动态拼出的类名登记在脚本的 `DYNAMIC`）
+- `tools/` — 仓库内的开发辅助脚本（不参与运行时）：`check_dead_css.py`（扫 `templates/*.html` 与 `static/js/*.js`；动态拼出的类名登记在脚本的 `DYNAMIC`）、`build_exe.py`（PyInstaller 单文件打包）
 - `README.md` — 面向使用者的说明（顶部有英文一句话简介与徽章，中英双栏；GitHub 仓库搜索只认 name/description/topics，描述里要留中文关键词）
 
 ## 归档方法（docs/）
@@ -73,11 +73,15 @@ for f in static/js/*.js; do node --check "$f" || echo "FAIL $f"; done
 # 死 CSS 核对：类选择器与 HTML/JS 引用做集合差，零命中退出码 1
 .venv/Scripts/python.exe tools/check_dead_css.py
 
+# 打包单文件 exe（产物 dist/QuickFilesSharing.exe；需先装 PyInstaller：
+# VIRTUAL_ENV=.venv uv pip install pyinstaller）
+.venv/Scripts/python.exe tools/build_exe.py
+
 # Linux: gunicorn -c gunicorn.conf.py http_messages_share:app
 # 配置固定单 worker + 不预加载（哈希线程/进程内锁的要求，理由见 conf 注释），勿调高
 ```
 
-上面三条就是 `.github/workflows/ci.yml` 的全部内容（2026-10-26 加入，push / PR 触发，不装依赖、不启服务）。**本地命令改了要同步改 workflow**，否则线上徽章与规矩漂移；新模块（第 14 个 js）不用改它——CI 里是 `static/js/*.js` 通配。
+上面前三条就是 `.github/workflows/ci.yml` 的全部内容（2026-10-26 加入，push / PR 触发，不装依赖、不启服务）；打包命令不进 CI（产物不入库）。**本地命令改了要同步改 workflow**，否则线上徽章与规矩漂移；新模块（第 14 个 js）不用改它——CI 里是 `static/js/*.js` 通配。
 
 验证/调试时**不要占用 5000**（可能有用户实例在跑），临时实例用 `python -c "from http_messages_share import app; app.run(port=5001)"` 方式起在别的端口。
 
@@ -106,8 +110,8 @@ for f in static/js/*.js; do node --check "$f" || echo "FAIL $f"; done
 - `safe_filename` / `normalize_username` 是所有入口的路径安全防线，新接口必须接入
 - 留言板：`GET/POST /api/board`（username 仍走 query/body），全员一块板、`BOARD_VISIBLE = 5` 只取最近 5 条，更早的留在 `messages.db` 不删；INSERT 用 `_board_lock` 串行化，`GET ?after=<latest_id>` 命中最新返回 `unchanged: true`；删除走 `POST /api/board/delete`，`delete_message()` 在 `_board_lock` 里比对 `author == username`，不匹配 403、不存在 404（用户名是自选的，这条只是"界面上删自己的"，不是安全边界）；前端删完调 `reload()` 而不是 `load()`——删中间那条时 `latest_id` 不变，带 `after` 的请求会被判成"没变化"；留言文本与设备名只进 `textContent`（设备名过 `normalize_device`：压平空白、去控制字符、限长 24），长留言靠 `.clip-text.collapsed` 折到 10 行，`fitClamps()` 量过 `scrollHeight` 才决定显不显「展开」
 - 分享链路：登录页读 `?u=<用户名>` 预填；本地记住的用户（`localStorage.clipboard_last_user` 存 `{u, exp}`，自登录/切换起固定 72h，自动进入不续期）命中时直接自动进入，过期即删并回登录页；**若链接的 `u` 与记住的用户不同，弹确认框问是否切换**（2026-10-27 起，此前是"命中记住我就完全不看 query"）。顶栏不再提供「记住我 / 清除记住的用户 / 退出」，切换用户时写新的 72h 记录。顶栏"二维码"按钮弹 `shareOrigin()+'/?u='+当前用户` 的离线二维码（vendor/qrcode.js 现画 SVG，无在线服务依赖）。文件行的「链接」按钮复制 `?u=<用户>&f=<文件名>`：`login.js` 的 `consumeLink()` 在进入用户时交给 `files.js` 的 `locateFile()`，列表渲染完滚动到该行并闪三下；**只消费一次**，找不到只 toast 提示，不自动下载
-- 路径锚定：`APP_DIR` 开发时 = py 文件目录，打包（`sys.frozen`）= exe 目录；`clipboards/`、`logs/` 永远在 `APP_DIR`，上传目录默认 `APP_DIR/files`，可在管理台改（`files_dir`，重启生效）。**勿改回 CWD 相对路径**，会复现"/api/download 与其他接口基准分裂"
-- 管理台 `/admin`：**仅 127.0.0.1**（`before_request` 拦截，其它来源 403；无鉴权，这是安全边界）；`/api/admin/*` 只收 JSON；目录浏览只列目录不列文件；删用户必须精确等于扫描到的用户名（不走 `normalize_username` 宽松映射）；日志只读尾部 256KB；「重启」= 关监听 + 起新进程（子进程 `QFS_NO_BROWSER=1` 避免重复开标签页、`QFS_RESTART=1` 让新进程等旧端口释放）+ `os._exit(0)`；状态变更靠重启，不做热切换
+- 路径锚定：`APP_DIR` 开发时 = py 文件目录，打包（`sys.frozen`）= exe 目录；`clipboards/`、`logs/` 永远在 `APP_DIR`，上传目录默认 `<下载目录>/qfs`（Windows 已知文件夹，不可写回退 `APP_DIR/files`），可在管理台改（`files_dir`，重启生效），不自动迁移旧目录。**勿改回 CWD 相对路径**，会复现"/api/download 与其他接口基准分裂"
+- 管理台 `/admin`：**仅 127.0.0.1**（`before_request` 拦截，其它来源 403；无鉴权，这是安全边界）；`/api/admin/*` 只收 JSON；目录浏览只列目录不列文件；删用户必须精确等于扫描到的用户名（不走 `normalize_username` 宽松映射）；日志只读尾部 256KB；「重启」= 关监听 + 起新进程（子进程 `QFS_NO_BROWSER=1` 避免重复开标签页、`QFS_RESTART=1` 让新进程等旧端口释放）+ `os._exit(0)`；状态变更靠重启，不做热切换；页面顶部显示局域网/本机访问地址并可一键复制；**打包版启动直接打开 `/admin`**（`browser_start_url()`，开发态仍进主站）；`QFS_NO_BROWSER=1` 会跳过自动开浏览器并记一行日志
 
 ## 约定
 

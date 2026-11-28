@@ -51,6 +51,60 @@ function closeModal(el) {
     setTimeout(() => { el.hidden = true; }, 240);
 }
 
+/* ---------- 访问地址 ---------- */
+
+let lanAddr = '';
+
+async function loadAddrs() {
+    try {
+        const data = await api('/api/server-addr');
+        $('local-addr').textContent = location.origin;
+        if (data.ip) {
+            const u = new URL(location.origin);
+            u.hostname = data.ip;
+            lanAddr = u.origin;
+            $('lan-addr').textContent = lanAddr;
+            $('copy-lan').disabled = false;
+        } else {
+            $('lan-addr').textContent = '未检测到局域网 IP';
+        }
+    } catch (e) {
+        $('lan-addr').textContent = '获取失败';
+    }
+}
+
+async function copyText(text) {
+    try {
+        if (navigator.clipboard && window.isSecureContext) {
+            await navigator.clipboard.writeText(text);
+            return true;
+        }
+    } catch (e) {
+        // 非安全上下文或权限被拒，走 execCommand 兜底
+    }
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try {
+        ok = document.execCommand('copy');
+    } catch (e) {
+        ok = false;
+    }
+    ta.remove();
+    return ok;
+}
+
+async function copyAddr(text) {
+    if (!text) return;
+    const ok = await copyText(text);
+    toast(ok ? `已复制：${text}` : '复制失败，请手动选择地址', ok ? 'success' : 'error');
+}
+
 /* ---------- 存储目录 ---------- */
 
 let currentDir = '';
@@ -355,6 +409,8 @@ async function restartServer() {
 
 $('restart-btn').addEventListener('click', restartServer);
 $('users-refresh').addEventListener('click', loadUsers);
+$('copy-lan').addEventListener('click', () => copyAddr(lanAddr));
+$('copy-local').addEventListener('click', () => copyAddr($('local-addr').textContent));
 
 $('pick-dir').addEventListener('click', () => {
     openModal($('dir-modal'));
@@ -423,5 +479,6 @@ $('log-view').addEventListener('scroll', () => {
 });
 
 loadConfig();
+loadAddrs();
 loadUsers();
 pollLogs();

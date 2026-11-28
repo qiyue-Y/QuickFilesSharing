@@ -49,7 +49,7 @@
 ```
 
 - `APP_DIR`：打包运行（`getattr(sys, "frozen", False)`）时取 `os.path.dirname(sys.executable)`；开发时取本文件所在目录。现有 `_BASE_DIR` 改为引用它。**打包后 `__file__` 指向临时解压目录，不能再用它定位数据。**
-- 启动顺序：读配置 → 校验 `files_dir`（绝对路径、存在、是目录、可写）→ 不合法记 WARNING 回退 `APP_DIR/files`；目录不存在则尝试创建。
+- 启动顺序：读配置 → 校验 `files_dir`（绝对路径、存在、是目录、可写）→ 不合法记 WARNING 回退默认目录（`<下载目录>/qfs`，不可写再退 `APP_DIR/files`）；目录不存在则尝试创建。
 - `clipboards/`、`logs/` 永远在 `APP_DIR` 下（小文件，跟程序走），只有上传文件跟着 `files_dir` 走。
 - 写配置用"临时文件 + `os.replace`"原子替换。配置里只存 `files_dir` 一项，端口等继续写死，避免出现第二个配置源。
 
