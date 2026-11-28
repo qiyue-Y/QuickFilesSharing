@@ -9,7 +9,7 @@
 
 局域网留言板 + 大文件快传服务。Windows 电脑上启动，同一局域网的电脑 / 手机用浏览器打开即可互传文本与文件，无需账号密码，无需装客户端。
 
-当前版本：**1.3**（版本号同时记在 git tag 与 `pyproject.toml`，规矩见 [`AGENTS.md`](AGENTS.md)「版本与发布」；许可证 MIT，见 [`LICENSE`](LICENSE)）
+当前版本：**1.4**（版本号同时记在 git tag 与 `pyproject.toml`，规矩见 [`AGENTS.md`](AGENTS.md)「版本与发布」；许可证 MIT，见 [`LICENSE`](LICENSE)）
 
 ![登录页：睡莲池背景 + 拱框展品 + 宣纸登录卡](assets/login.jpg)
 
@@ -18,6 +18,8 @@
 > 下图中的文件名、校验码与留言均为**演示数据**（临时沙箱里造的假文件假消息），顶栏地址也是示例段 `198.51.100.7`，不是任何真实机器。
 
 ## 快速开始
+
+Windows 用户可以直接用打包好的单文件程序：到 [Releases](https://github.com/qiyue-Y/QuickFilesSharing/releases/latest) 下载 `QuickFilesSharing.exe`，双击启动（首次运行在防火墙弹窗里选「专用网络」，浏览器会自动打开管理台）。上传的文件默认保存在「下载/qfs」，留言库与日志在 exe 旁边的文件夹。下面是源码运行方式：
 
 1. 首次安装依赖（任选其一）：
    - `uv sync`（推荐，仓库自带 uv.lock）
