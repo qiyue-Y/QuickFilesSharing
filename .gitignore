@@ -16,6 +16,10 @@ files/
 # Runtime logs
 logs/
 
+# Runtime config (admin console writes it)
+qfs-config.json
+qfs-config.json.tmp
+
 # Agent workspace
 .claude/
 .hallmark/

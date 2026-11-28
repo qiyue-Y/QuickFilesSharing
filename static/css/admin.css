@@ -1,0 +1,135 @@
+/* ============================================================
+   admin.css — 管理台（仅本机）：存储目录 / 用户 / 日志
+   规则收在 #admin-shell 与 .admin-* 作用域，不碰主站样式
+   ============================================================ */
+
+#admin-shell {
+  position: relative; z-index: 1;
+  max-width: 1080px; margin: 0 auto;
+  padding: clamp(18px, 3vw, 38px) clamp(16px, 3vw, 32px) 64px;
+}
+
+.admin-top {
+  display: flex; align-items: flex-end; justify-content: space-between;
+  gap: 16px; flex-wrap: wrap; margin-bottom: 18px;
+}
+.admin-brand h1 {
+  margin: 0;
+  font-family: var(--qfs-font-display); font-weight: 500;
+  font-size: clamp(26px, 3vw, 34px); letter-spacing: .16em;
+  color: var(--dusk-cream);
+}
+.admin-sub { margin: 6px 0 0; font-size: 11.5px; letter-spacing: .08em; color: var(--ink-faint); }
+.admin-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+
+.admin-card { margin-bottom: 16px; }
+
+.admin-path {
+  font-family: var(--qfs-font-mono); font-size: 13px; color: var(--gold-glint);
+  background: rgba(var(--rgb-pond-deep), .55);
+  border: 1px solid var(--hairline); border-radius: var(--qfs-radius-md);
+  padding: 10px 14px; word-break: break-all;
+}
+.admin-note { margin: 10px 0 0; font-size: 12px; line-height: 1.7; color: var(--gold-glint); }
+.admin-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 14px; }
+.admin-hint { font-size: 11.5px; color: var(--ink-faint); line-height: 1.6; }
+
+/* ---------- 用户表 ---------- */
+.admin-table-wrap { overflow-x: auto; margin-top: 4px; }
+.admin-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+.admin-table th {
+  text-align: left; padding: 8px 10px;
+  font-weight: 500; font-size: 11px; letter-spacing: .08em;
+  color: var(--ink-faint); white-space: nowrap;
+  border-bottom: 1px solid var(--hairline);
+}
+.admin-table th:last-child { width: 72px; }
+.admin-table td {
+  padding: 9px 10px; white-space: nowrap;
+  color: var(--ink-soft);
+  border-bottom: 1px solid rgba(var(--rgb-cream), .07);
+}
+.admin-table td.name { color: var(--dusk-cream); font-family: var(--qfs-font-mono); }
+.admin-table tr:last-child td { border-bottom: 0; }
+.admin-empty { text-align: center !important; color: var(--ink-faint) !important; padding: 20px 0 !important; }
+.admin-cell-num { font-variant-numeric: tabular-nums; }
+.admin-pending { color: var(--gold-glint); }
+
+/* ---------- 日志 ---------- */
+.admin-badge {
+  flex: none; font-size: 11px; color: var(--ink-faint);
+  border: 1px solid var(--hairline); border-radius: 999px; padding: 3px 10px;
+}
+.admin-badge.live { color: var(--lily-sage); border-color: rgba(var(--rgb-lily), .4); }
+.admin-badge.paused { color: var(--gold-glint); border-color: rgba(var(--rgb-gold), .4); }
+
+.admin-log {
+  margin-top: 12px; max-height: 420px; overflow: auto;
+  background: rgba(var(--rgb-pond-deep), .6);
+  border: 1px solid var(--hairline); border-radius: var(--qfs-radius-md);
+  padding: 12px 14px;
+  font-family: var(--qfs-font-mono); font-size: 11.5px; line-height: 1.7;
+  color: var(--ink-soft); word-break: break-all;
+}
+.admin-log-line { white-space: pre-wrap; }
+.admin-log-line .lv-warning { color: var(--gold-glint); }
+.admin-log-line .lv-error { color: var(--water-rose); }
+.admin-log-line .lv-debug { color: var(--ink-faint); }
+.admin-log-empty { color: var(--ink-faint); }
+
+/* ---------- 目录浏览 ---------- */
+.admin-browser { margin-top: 14px; }
+.admin-browser-bar { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+.admin-browser-path {
+  flex: 1; font-family: var(--qfs-font-mono); font-size: 12px;
+  color: var(--gold-glint); word-break: break-all;
+}
+.admin-browser-list {
+  max-height: 320px; overflow: auto;
+  border: 1px solid var(--hairline); border-radius: var(--qfs-radius-md);
+  background: rgba(var(--rgb-pond-deep), .45);
+}
+.admin-dir {
+  display: flex; align-items: center; gap: 9px; width: 100%;
+  padding: 9px 14px; text-align: left;
+  background: none; border: 0; border-bottom: 1px solid rgba(var(--rgb-cream), .05);
+  color: var(--dusk-cream); font: inherit; font-size: 12.5px; cursor: pointer;
+  transition: color .15s ease, background-color .15s ease;
+}
+.admin-dir:last-child { border-bottom: 0; }
+.admin-dir:hover { color: var(--gold-glint); background: rgba(var(--rgb-gold), .07); }
+.admin-dir:focus-visible { outline: 2px solid var(--gold-glint); outline-offset: -2px; }
+.admin-dir svg { flex: none; color: var(--gold-glint); opacity: .8; }
+.admin-dir-empty { padding: 18px 14px; font-size: 12px; color: var(--ink-faint); }
+
+/* ---------- 输入与遮罩 ---------- */
+.admin-input {
+  width: 100%; margin-top: 14px; padding: 9px 12px;
+  background: rgba(var(--rgb-pond-deep), .5);
+  border: 1px solid var(--qfs-input); border-radius: var(--qfs-radius-md);
+  color: var(--dusk-cream); font: inherit; font-size: 13px;
+}
+.admin-input:focus-visible { outline: 2px solid var(--gold-glint); outline-offset: 1px; }
+
+.admin-overlay {
+  position: fixed; inset: 0; z-index: 80;
+  display: grid; place-items: center; padding: 24px;
+  background: rgba(var(--rgb-shadow), .6);
+  -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px);
+}
+.admin-overlay-box {
+  max-width: 420px; text-align: center;
+  background: var(--paper-translucent-strong);
+  border: 1px solid var(--hairline); border-radius: var(--qfs-radius-lg);
+  padding: 26px 34px;
+  box-shadow: 0 30px 70px -24px rgba(var(--rgb-shadow), .7);
+}
+.admin-overlay-title {
+  margin: 0 0 8px; font-family: var(--qfs-font-serif); font-size: 16px;
+  letter-spacing: .18em; color: var(--gold-glint);
+}
+
+@media (max-width: 640px) {
+  .admin-top { align-items: flex-start; }
+  .admin-table { font-size: 12px; }
+}

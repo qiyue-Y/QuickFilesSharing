@@ -20,6 +20,13 @@ const listeners = {
 
 const mainGrid = document.getElementById('main-grid');
 
+/* 管理台只对本机开放，入口也只在本机打开时露出；局域网用户看不到 */
+const adminLink = document.getElementById('admin-link');
+if (adminLink) {
+    const host = location.hostname;
+    adminLink.hidden = !(host === 'localhost' || host === '127.0.0.1' || host === '[::1]');
+}
+
 const ctx = {
     getUsername: () => currentUsername,
 

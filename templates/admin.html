@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>管理台 · QFS</title>
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><rect width='24' height='24' rx='5' fill='%230f232b'/><circle cx='10' cy='14.5' r='6' fill='none' stroke='%23e7c184' stroke-width='1.6'/></svg>">
+    <link rel="stylesheet" href="/static/css/tokens.css">
+    <link rel="stylesheet" href="/static/css/ui.css">
+    <link rel="stylesheet" href="/static/css/admin.css">
+</head>
+<body class="admin-body">
+<div id="admin-shell">
+    <header class="admin-top">
+        <div class="admin-brand">
+            <h1>管理台</h1>
+            <p class="admin-sub">仅限本机访问 · 上传目录 / 用户清理 / 运行日志</p>
+        </div>
+        <div class="admin-actions">
+            <a class="qbtn sm" href="/">返回主站</a>
+            <button type="button" class="qbtn sm" id="restart-btn">重启服务</button>
+        </div>
+    </header>
+
+    <section class="panel admin-card">
+        <div class="panel-head">
+            <div class="panel-titles">
+                <h2>存储目录</h2>
+                <p class="zsub">上传的文件保存在这里；留言库与日志仍在程序目录</p>
+            </div>
+        </div>
+        <div class="admin-path" id="current-dir">读取中…</div>
+        <p class="admin-note" id="dir-note" hidden></p>
+        <div class="admin-row">
+            <button type="button" class="qbtn primary" id="pick-dir">更换目录</button>
+            <span class="admin-hint">更换后需重启服务才生效；现有文件不会自动搬运</span>
+        </div>
+    </section>
+
+    <section class="panel admin-card">
+        <div class="panel-head">
+            <div class="panel-titles">
+                <h2>用户</h2>
+                <p class="zsub">存储目录下的一级文件夹；删除会清空该用户全部文件，留言保留</p>
+            </div>
+            <button type="button" class="qbtn sm" id="users-refresh">刷新</button>
+        </div>
+        <div class="admin-table-wrap">
+            <table class="admin-table">
+                <thead>
+                    <tr><th>用户名</th><th>文件数</th><th>占用</th><th>未完成上传</th><th></th></tr>
+                </thead>
+                <tbody id="users-body">
+                    <tr><td colspan="5" class="admin-empty">加载中…</td></tr>
+                </tbody>
+            </table>
+        </div>
+    </section>
+
+    <section class="panel admin-card">
+        <div class="panel-head">
+            <div class="panel-titles">
+                <h2>运行日志</h2>
+                <p class="zsub">app.log 尾部，每 2 秒刷新；向上滚动即暂停跟随</p>
+            </div>
+            <span class="admin-badge" id="log-state">连接中</span>
+        </div>
+        <div class="admin-log" id="log-view" role="log" aria-live="off"></div>
+    </section>
+</div>
+
+<!-- 目录浏览 -->
+<div class="modal-mask" id="dir-modal" hidden>
+    <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="dir-title">
+        <div class="modal-head">
+            <h3 id="dir-title">选择存储目录</h3>
+            <button type="button" class="modal-close" id="dir-close" aria-label="关闭"><svg viewBox="0 0 14 14" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><line x1="2.8" y1="2.8" x2="11.2" y2="11.2"/><line x1="11.2" y1="2.8" x2="2.8" y2="11.2"/></svg></button>
+        </div>
+        <div class="admin-browser">
+            <div class="admin-browser-bar">
+                <button type="button" class="qbtn sm" id="dir-up">上级</button>
+                <span class="admin-browser-path" id="dir-path">此电脑</span>
+            </div>
+            <div class="admin-browser-list" id="dir-list"></div>
+        </div>
+        <div class="modal-foot">
+            <button type="button" class="qbtn" id="dir-cancel">取消</button>
+            <button type="button" class="qbtn primary" id="dir-choose" disabled>选这个目录</button>
+        </div>
+    </div>
+</div>
+
+<!-- 通用确认（可选输入校验） -->
+<div class="modal-mask" id="ask-modal" hidden>
+    <div class="modal-box sm" role="dialog" aria-modal="true" aria-labelledby="ask-title">
+        <div class="modal-head">
+            <h3 id="ask-title">确认</h3>
+            <button type="button" class="modal-close" id="ask-close" aria-label="关闭"><svg viewBox="0 0 14 14" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><line x1="2.8" y1="2.8" x2="11.2" y2="11.2"/><line x1="11.2" y1="2.8" x2="2.8" y2="11.2"/></svg></button>
+        </div>
+        <p class="confirm-body" id="ask-body"></p>
+        <input type="text" class="admin-input" id="ask-input" autocomplete="off" spellcheck="false" hidden>
+        <div class="modal-foot">
+            <button type="button" class="qbtn" id="ask-cancel">取消</button>
+            <button type="button" class="qbtn" id="ask-ok">确认</button>
+        </div>
+    </div>
+</div>
+
+<!-- 重启遮罩 -->
+<div class="admin-overlay" id="restart-overlay" hidden>
+    <div class="admin-overlay-box">
+        <p class="admin-overlay-title">正在重启服务…</p>
+        <p class="admin-hint" id="restart-hint">页面会在服务恢复后自动刷新</p>
+    </div>
+</div>
+
+<div class="toast-host" id="toast-host" aria-live="polite"></div>
+
+<script type="module" src="/static/js/admin.js"></script>
+</body>
+</html>

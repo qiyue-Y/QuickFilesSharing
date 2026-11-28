@@ -21,7 +21,7 @@ jobs:
       - name: Python syntax
         run: python -m py_compile http_messages_share.py
 
-      - name: JS syntax (13 modules)
+      - name: JS syntax (static/js/*.js)
         run: |
           for f in static/js/*.js; do
             node --check "$f" || exit 1

@@ -5,6 +5,7 @@
      文件按用户隔离存 files/<用户名>/
 运行：python http_messages_share.py
 访问：http://localhost:5000（启动后自动打开浏览器；端口被旧实例占用时会拒绝启动）
+管理台：http://localhost:5000/admin（仅本机可开：改存储目录、清理用户文件、看日志）
 上传限制：最大30GB（支持分片并行上传，跑满带宽）
 下载：支持 Range 分片并行下载
 完整性：每个文件记录 SHA-256（上传完成后转后台线程计算），可对比校验
@@ -23,6 +24,7 @@ import sys
 import os
 import time
 import shutil
+import subprocess
 import threading
 import webbrowser
 from logging.handlers import RotatingFileHandler
@@ -56,15 +58,22 @@ BOARD_VISIBLE = 5        # 页面只展示最近 5 条，更早的留在库里�
 BOARD_TEXT_MAX = 2000    # 单条留言字数上限
 _board_lock = threading.Lock()   # 串行化 INSERT，避免多线程同时写
 
-# 存储目录：锚定到 py 文件所在目录。send_from_directory 以 app.root_path（即本文件位置）为基准，
-# 其余接口若跟随进程 CWD，从其他目录启动服务时两边会分裂（列表有文件、下载 404），故统一锚定
-_BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-CLIPBOARD_DIR = os.path.join(_BASE_DIR, "clipboards")
+# 程序目录锚定：打包成 exe 后 __file__ 指向临时解压目录，数据必须落在 exe 旁边，
+# 所以 frozen 时取 sys.executable 所在目录；其余接口也统一用它，不跟进程 CWD 走
+APP_DIR = (
+    os.path.dirname(os.path.abspath(sys.executable))
+    if getattr(sys, "frozen", False)
+    else os.path.dirname(os.path.abspath(__file__))
+)
+CONFIG_FILE = os.path.join(APP_DIR, "qfs-config.json")
+DEFAULT_FILES_DIR = os.path.join(APP_DIR, "files")
+
+# 留言库与日志永远跟程序走；上传文件目录可在管理台改（qfs-config.json 的 files_dir）
+CLIPBOARD_DIR = os.path.join(APP_DIR, "clipboards")
 BOARD_DB = os.path.join(CLIPBOARD_DIR, "messages.db")   # 共享留言板；开着库时同目录会有 -wal/-shm
-FILES_DIR = os.path.join(_BASE_DIR, "files")
-LOG_DIR = os.path.join(_BASE_DIR, "logs")
+LOG_DIR = os.path.join(APP_DIR, "logs")
 LOG_FILE = os.path.join(LOG_DIR, "app.log")
-for _d in (CLIPBOARD_DIR, FILES_DIR, LOG_DIR):
+for _d in (CLIPBOARD_DIR, LOG_DIR):
     if not os.path.exists(_d):
         os.makedirs(_d)
 
@@ -98,6 +107,44 @@ def setup_logging():
 
 
 setup_logging()
+
+
+def load_files_dir():
+    """读 qfs-config.json 的 files_dir；不合法回退默认目录（配置只有这一项）"""
+    try:
+        with open(CONFIG_FILE, encoding="utf-8") as f:
+            configured = json.load(f).get("files_dir")
+    except FileNotFoundError:
+        configured = None
+    except Exception:
+        log.exception("配置文件读取失败，回退默认目录: %s", CONFIG_FILE)
+        configured = None
+    if isinstance(configured, str) and configured.strip() and os.path.isabs(configured.strip()):
+        target = os.path.normpath(configured.strip())
+        try:
+            os.makedirs(target, exist_ok=True)
+            if os.access(target, os.W_OK):
+                return target
+            log.error("配置的存储目录不可写，回退默认目录: %s", target)
+        except OSError:
+            log.exception("配置的存储目录无法创建，回退默认目录: %s", target)
+    elif configured is not None:
+        log.warning("配置里的 files_dir 不合法（需绝对路径），回退默认目录: %r", configured)
+    os.makedirs(DEFAULT_FILES_DIR, exist_ok=True)
+    return DEFAULT_FILES_DIR
+
+
+def save_files_dir(path):
+    """原子写配置：临时文件 + fsync + os.replace"""
+    tmp = CONFIG_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"files_dir": path}, f, ensure_ascii=False, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, CONFIG_FILE)
+
+
+FILES_DIR = load_files_dir()
 
 
 def normalize_username(username):
@@ -721,6 +768,23 @@ def human_size(num_bytes):
         num_bytes /= 1024
 
 
+_LOCAL_ADDRS = {"127.0.0.1", "::1", "::ffff:127.0.0.1"}
+_server_ref = None   # 管理台「重启」要关闭监听；waitress 实例创建后回填
+
+
+@app.before_request
+def _guard_admin_local_only():
+    """管理台没有鉴权，只认本机回环地址；其它来源一律 403"""
+    path = request.path
+    if path == "/admin" or path.startswith("/admin/") or path.startswith("/api/admin"):
+        if request.remote_addr not in _LOCAL_ADDRS:
+            log.warning("拒绝非本机访问管理台: from=%s %s", request.remote_addr, path)
+            if path.startswith("/api/"):
+                return jsonify({"success": False, "error": "管理台仅限本机访问"}), 403
+            return "<h1>403 Forbidden</h1><p>管理台仅限本机访问</p>", 403
+    return None
+
+
 @app.before_request
 def _request_start():
     g.request_start = time.monotonic()
@@ -741,7 +805,9 @@ def _request_end(resp):
     elif request.path.startswith("/api/") and request.path not in ("/api/download", "/api/download/chunk"):
         resp.headers["Cache-Control"] = "no-store"
     # 分片级请求量大（30GB ≈ 960 条），降为 DEBUG；关键事件（完成/取消/中断）仍为 INFO
-    log_fn = log.debug if request.path in ("/api/upload/chunk", "/api/download/chunk") else log.info
+    # 管理台的日志轮询与重启探活同样降噪，否则日志里全是它们自己
+    _quiet = ("/api/upload/chunk", "/api/download/chunk", "/api/admin/logs", "/api/ping")
+    log_fn = log.debug if request.path in _quiet else log.info
     log_fn(
         "%s %s %s -> %s %s %.2fs%s",
         request.remote_addr,
@@ -1228,6 +1294,228 @@ except Exception:
     log.exception("留言板初始化失败（建表），留言接口将不可用")
 
 
+# ============================== 管理台 ==============================
+# 全部接口只对本机开放（见 _guard_admin_local_only）；无鉴权，这是唯一的安全边界
+
+@app.route('/admin')
+def admin_page():
+    return render_template('admin.html')
+
+
+@app.route('/api/ping')
+def api_ping():
+    """存活探测：管理台重启后轮询；将来单实例判断也复用它"""
+    return jsonify({"ok": True, "app": "QuickFilesSharing"})
+
+
+@app.route('/api/admin/config', methods=['GET'])
+def admin_get_config():
+    return jsonify({
+        "files_dir": os.path.abspath(FILES_DIR),
+        "default_files_dir": os.path.abspath(DEFAULT_FILES_DIR),
+        "app_dir": APP_DIR,
+        "config_file": CONFIG_FILE,
+        "config_exists": os.path.isfile(CONFIG_FILE),
+    })
+
+
+@app.route('/api/admin/config', methods=['POST'])
+def admin_set_config():
+    data = request.get_json(silent=True) or {}
+    raw = data.get("files_dir")
+    if not isinstance(raw, str) or not raw.strip():
+        return bad_request("请填写目录")
+    path = os.path.normpath(raw.strip())
+    if not os.path.isabs(path):
+        return bad_request("必须是绝对路径")
+    if not os.path.isdir(path):
+        return bad_request("目录不存在")
+    if os.path.normcase(path) == os.path.normcase(os.path.abspath(APP_DIR)):
+        return bad_request("不能选程序所在目录，请选一个单独的文件夹")
+    probe = os.path.join(path, f".qfs-write-test-{os.getpid()}")
+    try:
+        with open(probe, "w", encoding="utf-8") as f:
+            f.write("ok")
+        os.remove(probe)
+    except OSError:
+        log.exception("存储目录写入测试失败: %s", path)
+        return bad_request("该目录不可写，请换一个")
+    if os.path.normcase(path) == os.path.normcase(os.path.abspath(FILES_DIR)):
+        return jsonify({"ok": True, "need_restart": False, "files_dir": path})
+    save_files_dir(path)
+    log.info("存储目录已改为: %s（重启生效，原目录 %s）", path, os.path.abspath(FILES_DIR))
+    return jsonify({"ok": True, "need_restart": True, "files_dir": path})
+
+
+@app.route('/api/admin/fs')
+def admin_fs():
+    """服务端目录浏览器：只列目录，不列文件；仅本机可达"""
+    raw = (request.args.get("path") or "").strip()
+    if not raw:
+        if os.name == "nt":
+            entries = [
+                {"name": f"{letter}:\\", "path": f"{letter}:\\"}
+                for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                if os.path.exists(f"{letter}:\\")
+            ]
+        else:
+            entries = [{"name": "/", "path": "/"}]
+        return jsonify({"path": None, "parent": None, "entries": entries})
+    if not os.path.isabs(raw):
+        return bad_request("必须是绝对路径")
+    path = os.path.normpath(raw)
+    if not os.path.isdir(path):
+        return bad_request("目录不存在或不可访问")
+    entries = []
+    try:
+        with os.scandir(path) as it:
+            for entry in it:
+                try:
+                    if entry.is_dir():
+                        entries.append({"name": entry.name, "path": os.path.join(path, entry.name)})
+                except OSError:
+                    continue
+    except OSError:
+        return bad_request("无法读取该目录（权限不足）")
+    entries.sort(key=lambda e: e["name"].lower())
+    parent = os.path.dirname(path)
+    if os.path.normcase(parent) == os.path.normcase(path):
+        parent = ""   # 盘符根：上级回到盘符列表
+    return jsonify({"path": path, "parent": parent, "entries": entries})
+
+
+def _user_disk_usage(user_dir):
+    """顶层可见文件的数量与总字节；另返回未完成上传批次数（.uploads 下的子目录数）"""
+    count = size = 0
+    try:
+        with os.scandir(user_dir) as it:
+            for entry in it:
+                if entry.name.startswith("."):
+                    continue
+                try:
+                    if entry.is_file(follow_symlinks=False):
+                        count += 1
+                        size += entry.stat(follow_symlinks=False).st_size
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    pending = 0
+    try:
+        with os.scandir(os.path.join(user_dir, UPLOAD_TMP)) as it:
+            pending = sum(1 for entry in it if entry.is_dir())
+    except OSError:
+        pass
+    return count, size, pending
+
+
+@app.route('/api/admin/users')
+def admin_users():
+    users = []
+    if os.path.isdir(FILES_DIR):
+        for name in os.listdir(FILES_DIR):
+            if name.startswith("."):
+                continue
+            user_dir = os.path.join(FILES_DIR, name)
+            if not os.path.isdir(user_dir):
+                continue
+            count, size, pending = _user_disk_usage(user_dir)
+            users.append({
+                "name": name,
+                "file_count": count,
+                "size": size,
+                "pending_uploads": pending,
+            })
+    users.sort(key=lambda u: (-u["size"], u["name"].lower()))
+    return jsonify({"users": users, "files_dir": os.path.abspath(FILES_DIR)})
+
+
+@app.route('/api/admin/users/delete', methods=['POST'])
+def admin_delete_user():
+    data = request.get_json(silent=True) or {}
+    username = data.get("username")
+    if not isinstance(username, str) or not username or username.startswith("."):
+        return bad_request("用户名不合法")
+    target = os.path.abspath(os.path.join(FILES_DIR, username))
+    # 只允许 FILES_DIR 的直接子目录：拼出的路径最后一段必须原样等于用户名
+    if os.path.basename(target) != username or not os.path.isdir(target):
+        return jsonify({"success": False, "error": "用户不存在"}), 404
+    count, size, _ = _user_disk_usage(target)
+    failed = []
+
+    def _on_error(func, path, exc):
+        failed.append(os.path.relpath(path, target))
+
+    try:
+        shutil.rmtree(target, onexc=_on_error)
+    except OSError:
+        log.exception("删除用户目录失败: %s", target)
+        return jsonify({"success": False, "error": "删除失败，详情见服务端日志"}), 500
+    if failed:
+        log.warning("删除用户部分失败: user=%s 失败条目=%s", username, failed[:10])
+        return jsonify({"success": False, "error": "有文件正在使用或权限不足", "failed": failed})
+    log.info("删除用户全部文件: user=%s files=%d size=%s", username, count, human_size(size))
+    return jsonify({"success": True})
+
+
+LOG_TAIL_BYTES = 256 * 1024   # 日志只看尾部，不整读
+
+
+@app.route('/api/admin/logs')
+def admin_logs():
+    try:
+        tail = int(request.args.get("tail", "200"))
+    except ValueError:
+        tail = 200
+    tail = max(1, min(tail, 2000))
+    if not os.path.isfile(LOG_FILE):
+        return jsonify({"lines": [], "missing": True, "size": 0, "mtime": 0})
+    try:
+        size = os.path.getsize(LOG_FILE)
+        mtime = os.path.getmtime(LOG_FILE)
+        with open(LOG_FILE, "rb") as f:
+            start = max(0, size - LOG_TAIL_BYTES)
+            f.seek(start)
+            data = f.read()
+    except OSError:
+        log.exception("读取日志文件失败: %s", LOG_FILE)
+        return jsonify({"lines": [], "missing": True, "size": 0, "mtime": 0})
+    lines = data.decode("utf-8", errors="replace").splitlines()
+    if start > 0 and lines:
+        lines = lines[1:]   # 丢掉被截断的首行
+    return jsonify({"lines": lines[-tail:], "missing": False, "size": size, "mtime": mtime})
+
+
+@app.route('/api/admin/restart', methods=['POST'])
+def admin_restart():
+    """先回执，再由后台线程关监听、起新进程、退出旧进程"""
+    if "gunicorn" in sys.modules:
+        return jsonify({"success": False, "error": "当前由 gunicorn 托管，请在服务管理器里重启"}), 409
+    if _server_ref is None:
+        return jsonify({"success": False, "error": "当前不是 waitress 生产模式，请手动重新运行程序"}), 409
+
+    def _restart():
+        time.sleep(0.5)   # 让 HTTP 响应先发完
+        args = (
+            [sys.executable]
+            if getattr(sys, "frozen", False)
+            else [sys.executable, os.path.abspath(__file__)]
+        )
+        env = dict(os.environ, QFS_NO_BROWSER="1", QFS_RESTART="1")
+        try:
+            if _server_ref is not None:
+                _server_ref.close()
+            subprocess.Popen(args, cwd=APP_DIR, env=env, close_fds=True)
+        except Exception:
+            log.exception("重启失败：新进程未能启动，请手动重新打开程序")
+        else:
+            log.info("管理台触发重启，旧进程退出")
+        os._exit(0)
+
+    threading.Thread(target=_restart, name="admin-restart", daemon=True).start()
+    return jsonify({"ok": True})
+
+
 def check_port_in_use(port, timeout=1.0):
     """探测端口是否已有服务在听。waitress 在 Windows 上允许双绑同一端口
     （SO_REUSEADDR 语义），旧实例还在跑时新代码不会生效，启动前先拦下"""
@@ -1268,6 +1556,8 @@ def get_primary_lan_ip():
 
 def open_browser_when_ready(url):
     """延迟 1 秒在服务器本机打开浏览器（等监听就绪），失败静默"""
+    if os.environ.get("QFS_NO_BROWSER") == "1":
+        return
     def _open():
         try:
             webbrowser.open(url)
@@ -1322,6 +1612,8 @@ def run_prod_server(ip):
                 # 计时变成"内存拷贝速度"，客户端实际还在慢速接收（见 outbuf_high_watermark 默认值）
                 outbuf_high_watermark=OUTBUF_HIGH_WATERMARK,
             )
+            global _server_ref
+            _server_ref = server
 
             # 设置 socket 选项：增大缓冲 + 禁用 Nagle
             # create_server 单 socket 时返回 TcpWSGIServer（有 .socket），
@@ -1373,12 +1665,21 @@ if __name__ == '__main__':
     print("=" * 60)
 
     if check_port_in_use(5000):
-        print("  [错误] 端口 5000 已有服务在运行，本次启动退出。")
-        print("  很可能是旧实例没关（它仍在跑旧代码，改动不会生效）：")
-        print("    netstat -ano | findstr :5000   ← 找到 PID")
-        print("    taskkill /PID <PID> /F         ← 结束后再启动")
-        log.error("端口 5000 已被占用，拒绝启动")
-        sys.exit(1)
+        port_busy = True
+        if os.environ.get("QFS_RESTART") == "1":
+            # 管理台重启：旧进程刚退出时端口可能还没完全释放，等一等再判
+            for _ in range(20):
+                time.sleep(0.25)
+                if not check_port_in_use(5000):
+                    port_busy = False
+                    break
+        if port_busy:
+            print("  [错误] 端口 5000 已有服务在运行，本次启动退出。")
+            print("  很可能是旧实例没关（它仍在跑旧代码，改动不会生效）：")
+            print("    netstat -ano | findstr :5000   ← 找到 PID")
+            print("    taskkill /PID <PID> /F         ← 结束后再启动")
+            log.error("端口 5000 已被占用，拒绝启动")
+            sys.exit(1)
 
     log.info("服务启动: 局域网IP=%s 最大上传=30GB", lan_ips or ["未知"])
     start_hash_reconcile()

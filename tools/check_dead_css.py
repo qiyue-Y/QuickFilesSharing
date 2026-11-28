@@ -18,7 +18,7 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 ROOT = Path(__file__).resolve().parent.parent
 CSS_DIR = ROOT / "static" / "css"
-SOURCES = [ROOT / "templates" / "index.html", *(ROOT / "static" / "js").glob("*.js")]
+SOURCES = [*(ROOT / "templates").glob("*.html"), *(ROOT / "static" / "js").glob("*.js")]
 
 COMMENT_RE = re.compile(r"/\*.*?\*/", re.S)
 # 规则前奏（`{` 之前）里的类名：点号后必须接字母，避开 `.46`、`.woff2`、`.css`
@@ -37,8 +37,13 @@ JS_SELECTOR_RE = re.compile(r"querySelector(?:All)?\(\s*([^;\n]*?)\s*\)")
 # 类名由变量拼出来、上面那些式子扫不到的，登记在这里。
 # toast 色调：`static/js/ui.js:12  el.className = 'toast ' + type`，
 # type 由 22 处调用点传入字面量 'success' / 'warn' / 'error'。
-# 新增 toast 类型时这里要补一条，否则会被误报成死规则（误报不致命，漏报才致命）。
-DYNAMIC = {"success", "warn", "error"}
+# 管理台日志级别：`static/js/admin.js  span.className = \`lv-${level.toLowerCase()}\``，
+# level 只可能是 WARNING / ERROR / DEBUG（INFO 走无类名分支）。
+# 新增这类动态类时这里要补一条，否则会被误报成死规则（误报不致命，漏报才致命）。
+DYNAMIC = {
+    "success", "warn", "error",
+    "lv-warning", "lv-error", "lv-debug",
+}
 
 
 def _strings(chunk):
