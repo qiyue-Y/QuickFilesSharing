@@ -108,11 +108,13 @@ async function copyAddr(text) {
 /* ---------- 存储目录 ---------- */
 
 let currentDir = '';
+let nativePick = false;
 
 async function loadConfig() {
     try {
         const cfg = await api('/api/admin/config');
         currentDir = cfg.files_dir;
+        nativePick = Boolean(cfg.native_pick);
         $('current-dir').textContent = cfg.files_dir;
     } catch (e) {
         $('current-dir').textContent = '读取失败';
@@ -412,10 +414,31 @@ $('users-refresh').addEventListener('click', loadUsers);
 $('copy-lan').addEventListener('click', () => copyAddr(lanAddr));
 $('copy-local').addEventListener('click', () => copyAddr($('local-addr').textContent));
 
-$('pick-dir').addEventListener('click', () => {
+$('pick-dir').addEventListener('click', async () => {
+    if (!nativePick) {
+        openBrowser();
+        return;
+    }
+    $('pick-dir').disabled = true;
+    try {
+        const res = await api('/api/admin/pick-dir', { method: 'POST', body: {} });
+        if (!res.path) {
+            toast('已取消选择', 'warn');
+            return;
+        }
+        await applyDir(res.path);
+    } catch (e) {
+        toast(e.message, 'error');
+        openBrowser();
+    } finally {
+        $('pick-dir').disabled = false;
+    }
+});
+
+function openBrowser() {
     openModal($('dir-modal'));
     loadBrowse(currentDir || null);
-});
+}
 $('dir-close').addEventListener('click', () => closeModal($('dir-modal')));
 $('dir-cancel').addEventListener('click', () => closeModal($('dir-modal')));
 $('dir-up').addEventListener('click', () => loadBrowse(browseParent || null));
@@ -423,14 +446,17 @@ $('dir-modal').addEventListener('click', e => {
     if (e.target === $('dir-modal')) closeModal($('dir-modal'));
 });
 
-$('dir-choose').addEventListener('click', async () => {
-    if (!browsePath) return;
+$('dir-choose').addEventListener('click', () => {
+    if (browsePath) applyDir(browsePath);
+});
+
+async function applyDir(path) {
     const oldDir = currentDir;
     $('dir-choose').disabled = true;
     try {
         const res = await api('/api/admin/config', {
             method: 'POST',
-            body: { files_dir: browsePath },
+            body: { files_dir: path },
         });
         currentDir = res.files_dir;
         $('current-dir').textContent = res.files_dir;
@@ -440,6 +466,7 @@ $('dir-choose').addEventListener('click', async () => {
             note.hidden = false;
             note.textContent = `已保存新目录，重启后生效。原目录 ${oldDir} 里的文件不会自动搬过去。`;
             toast('已保存，重启后生效', 'warn');
+            hintRestart();
         } else {
             note.hidden = true;
             toast('存储目录没有变化', 'success');
@@ -447,8 +474,19 @@ $('dir-choose').addEventListener('click', async () => {
     } catch (e) {
         toast(e.message, 'error');
     } finally {
-        $('dir-choose').disabled = false;
+        $('dir-choose').disabled = !browsePath;
     }
+}
+
+function hintRestart() {
+    const btn = $('restart-btn');
+    btn.classList.remove('attention');
+    void btn.offsetWidth;   // 连点两次也要能重播动画
+    btn.classList.add('attention');
+}
+
+$('restart-btn').addEventListener('animationend', () => {
+    $('restart-btn').classList.remove('attention');
 });
 
 $('ask-ok').addEventListener('click', () => {

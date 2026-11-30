@@ -1,4 +1,4 @@
-/* api.js — 15 个接口的封装与传输常量。username 只走 query/body，绝不进请求头 */
+/* api.js — 接口封装与传输常量。username 与相对路径只走 query/body，绝不进请求头 */
 
 export const CHUNK_SIZE = 32 * 1024 * 1024;          // 32MB 每片
 export const PARALLEL_STREAMS = 4;                   // 4 路并行
@@ -51,16 +51,19 @@ export const api = {
     files: (username) => getJSON('/api/files', { username }),
     disk: () => getJSON('/api/disk', {}),
     serverAddr: () => getJSON('/api/server-addr', {}),
-    fileInfo: (username, filename) => getJSON('/api/file/info', { username, filename }),
-    fileHash: (username, filename) => getJSON('/api/file/hash', { username, filename }),
-    remove: (username, filename) => postJSON('/api/delete', { username, filename }),
+    fileInfo: (username, path) => getJSON('/api/file/info', { username, path }),
+    fileHash: (username, path) => getJSON('/api/file/hash', { username, path }),
+    remove: (username, path) => postJSON('/api/delete', { username, path }),
     merge: (payload) => postJSON('/api/upload/merge', payload),
     uploadStatus: (username, fileId) => getJSON('/api/upload/status', { username, file_id: fileId }),
     abortUpload: (username, fileId) => postJSON('/api/upload/abort', { username, file_id: fileId }),
+    zipBuild: (username, path) => postJSON('/api/zip/build', { username, path }),
+    zipJobs: (username) => getJSON('/api/zip/jobs', { username }),
 
-    chunkUploadUrl: (username, filename) => url('/api/upload/chunk', { username, filename }),
-    chunkDownloadUrl: (username, filename) => url('/api/download/chunk', { username, filename, token: clientToken() }),
-    downloadUrl: (username, filename) => url('/api/download', { username, filename, token: clientToken() }),
+    chunkUploadUrl: (username, path) => url('/api/upload/chunk', { username, path }),
+    chunkDownloadUrl: (username, path) => url('/api/download/chunk', { username, path, token: clientToken() }),
+    downloadUrl: (username, path) => url('/api/download', { username, path, token: clientToken() }),
+    zipDownloadUrl: (username, path) => url('/api/zip/download', { username, path, token: clientToken() }),
 };
 
 /* 复制给别人的地址：页面用 localhost 打开时换成服务器局域网 IP，否则接收端连不上。

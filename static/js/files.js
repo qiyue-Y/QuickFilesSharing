@@ -1,12 +1,24 @@
-/* files.js — 文件列表渲染、删除、文件信息弹窗（spec §4.1 / §4.3） */
+/* files.js — 文件树渲染、多选批量下载、删除、目录打包入口
+ * 目录结构由 /api/files 的扁平相对路径在前端拼树；zip 状态由 zip.js 统一维护。 */
 
 import { api, shareOrigin, clientToken } from './api.js';
 import { verifyFile, VERIFY_MAX } from './verify.js';
 import { formatSize, formatDate, escapeHtml, fileIcon } from './format.js';
 import { toast, copyText, openModal, closeModal, closeOnBackdrop, confirmDialog, createGeneration } from './ui.js';
+import * as zip from './zip.js';
+import { batchDownload } from './download.js';
 
 const listEl = document.getElementById('file-list');
 const modal = document.getElementById('hash-modal');
+const toolbar = document.getElementById('file-toolbar');
+const pickAll = document.getElementById('pick-all');
+const pickCount = document.getElementById('pick-count');
+const pickBusy = document.getElementById('pick-busy');
+const batchBtn = document.getElementById('batch-dl');
+
+function basename(path) {
+    return path.split('/').pop();
+}
 
 /* ---------- 弹窗里的命令块 ---------- */
 
@@ -27,15 +39,16 @@ function verifyCommands(filename) {
     ]);
 }
 
-function downloadCommands(username, filename, origin) {
+function downloadCommands(username, path, origin) {
     // 命令行下载也带上当前浏览器的会话 token，服务端日志才能和页面操作对上
-    const params = new URLSearchParams({ username, filename, token: clientToken() });
+    const params = new URLSearchParams({ username, path, token: clientToken() });
     const url = `${origin}/api/download?${params}`;
+    const name = basename(path);
     return cmdRows([
-        ['Windows · CMD', `curl -C - -o "${filename}" "${url}"`],
-        ['Windows · PowerShell', `curl.exe -C - -o "${filename}" "${url}"`],
-        ['Linux / macOS', `curl -C - -o "${filename}" "${url}"`],
-        ['aria2 · 4 线程', `aria2c -x4 -s4 -c -o "${filename}" "${url}"`],
+        ['Windows · CMD', `curl -C - -o "${name}" "${url}"`],
+        ['Windows · PowerShell', `curl.exe -C - -o "${name}" "${url}"`],
+        ['Linux / macOS', `curl -C - -o "${name}" "${url}"`],
+        ['aria2 · 4 线程', `aria2c -x4 -s4 -c -o "${name}" "${url}"`],
     ]);
 }
 
@@ -75,13 +88,16 @@ function setHashBtn(btn, sha256) {
     }
 }
 
-/** 生成一行；文件名只进 data-* 与 textContent，不拼进 HTML */
-export function makeRow({ name, size, mtime, sha256 }) {
+/** 生成一行文件；路径只进 data-* 与 textContent，不拼进 HTML */
+export function makeRow({ path, label, size, mtime, sha256, pickable = true }) {
     const cell = document.createElement('div');
     cell.className = 'fcell';
-    cell.dataset.filename = name;
+    cell.dataset.path = path;
+    cell.dataset.pickable = pickable ? '1' : '0';
+    const name = label || basename(path);
     cell.innerHTML = `
         <div class="frow">
+            ${pickable ? '<input type="checkbox" class="fpick" aria-label="选择文件">' : ''}
             <span class="ftype">${fileIcon(name)}</span>
             <div class="fmeta">
                 <div class="fname"></div>
@@ -97,7 +113,7 @@ export function makeRow({ name, size, mtime, sha256 }) {
 
     const fname = cell.querySelector('.fname');
     fname.textContent = name;
-    fname.title = name;
+    fname.title = path;
 
     const sub = cell.querySelector('.fsub');
     const pre = document.createElement('span');
@@ -112,18 +128,162 @@ export function makeRow({ name, size, mtime, sha256 }) {
     return cell;
 }
 
-/** 后台算完的校验码回写到对应行（文件名比对 dataset，不拼选择器） */
-function updateRowHash(filename, sha256) {
+/** 目录行：名称下方就是 zip 状态区（打包进度 / 完成标记 / 下载入口） */
+function makeDirCell(node) {
+    const cell = document.createElement('div');
+    cell.className = 'dcell';
+    cell.dataset.path = node.path;
+    cell.dataset.files = String(node.count);
+    cell.innerHTML = `
+        <div class="frow drow">
+            <button type="button" class="dchev" aria-expanded="true" aria-label="收起目录">
+                <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
+            </button>
+            <span class="ftype dfold" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M3.5 7h6l2 2.2h9V18a1.5 1.5 0 0 1-1.5 1.5H5A1.5 1.5 0 0 1 3.5 18z"/><path d="M3.5 9.2V6.6A1.6 1.6 0 0 1 5.1 5h3.6l2.2 2.2"/></svg></span>
+            <div class="fmeta">
+                <div class="fname"></div>
+                <div class="dzip" hidden></div>
+                <div class="fsub"><span class="fsub-pre"></span></div>
+            </div>
+            <div class="factions">
+                <button type="button" class="qbtn sm dpack">打包</button>
+                <button type="button" class="qbtn sm danger ddel">删除</button>
+            </div>
+        </div>`;
+    const fname = cell.querySelector('.fname');
+    fname.textContent = node.name + '/';
+    fname.title = node.path + '/';
+    cell.querySelector('.fsub-pre').textContent = `${node.count} 个文件 · ${formatSize(node.bytes)}`;
+    return cell;
+}
+
+/* ---------- 树 ---------- */
+
+function buildTree(files) {
+    const root = { name: '', path: '', dirs: new Map(), files: [] };
+    for (const file of files) {
+        const parts = file.path.split('/');
+        let node = root;
+        for (let i = 0; i < parts.length - 1; i++) {
+            const seg = parts[i];
+            const path = node.path ? `${node.path}/${seg}` : seg;
+            let child = node.dirs.get(seg);
+            if (!child) {
+                child = { name: seg, path, dirs: new Map(), files: [] };
+                node.dirs.set(seg, child);
+            }
+            node = child;
+        }
+        node.files.push(file);
+    }
+    return root;
+}
+
+function aggregate(node) {
+    let count = node.files.length;
+    let bytes = node.files.reduce((s, f) => s + (f.size || 0), 0);
+    for (const child of node.dirs.values()) {
+        const sub = aggregate(child);
+        count += sub.count;
+        bytes += sub.bytes;
+    }
+    node.count = count;
+    node.bytes = bytes;
+    return { count, bytes };
+}
+
+function byName(a, b) {
+    return a.name.localeCompare(b.name, 'zh-Hans-CN');
+}
+
+function renderInto(node, container) {
+    for (const child of [...node.dirs.values()].sort(byName)) {
+        const cell = makeDirCell(child);
+        const kids = document.createElement('div');
+        kids.className = 'dchildren';
+        renderInto(child, kids);
+        cell.appendChild(kids);
+        container.appendChild(cell);
+    }
+    for (const f of [...node.files].sort(byName)) {
+        container.appendChild(makeRow({ path: f.path, size: f.size, mtime: f.mtime, sha256: f.sha256 }));
+    }
+}
+
+/* ---------- 勾选与批量下载 ---------- */
+
+const selected = new Set();
+let batchRunning = false;
+
+function syncToolbar() {
+    const pickable = Array.from(listEl.querySelectorAll('.fcell'))
+        .filter(c => c.dataset.pickable === '1');
+    const total = pickable.length;
+    const n = selected.size;
+    pickCount.textContent = n ? `已选 ${n} 项` : '未选择文件';
+    pickAll.disabled = total === 0;
+    pickAll.checked = n > 0 && n === total;
+    pickAll.indeterminate = n > 0 && n < total;
+    batchBtn.disabled = n === 0 || batchRunning;
+}
+
+pickAll.addEventListener('change', () => {
+    selected.clear();
+    const boxes = listEl.querySelectorAll('.fpick');
+    if (pickAll.checked) {
+        listEl.querySelectorAll('.fcell[data-pickable="1"]').forEach(cell => {
+            selected.add(cell.dataset.path);
+            const box = cell.querySelector('.fpick');
+            if (box) box.checked = true;
+        });
+    } else {
+        boxes.forEach(box => { box.checked = false; });
+    }
+    syncToolbar();
+});
+
+listEl.addEventListener('change', e => {
+    const box = e.target.closest && e.target.closest('.fpick');
+    if (!box) return;
+    const cell = box.closest('.fcell');
+    const path = cell && cell.dataset.path;
+    if (!path) return;
+    if (box.checked) selected.add(path);
+    else selected.delete(path);
+    syncToolbar();
+});
+
+batchBtn.addEventListener('click', async () => {
+    if (batchRunning || selected.size === 0) return;
+    const paths = Array.from(selected).sort();
+    batchRunning = true;
+    pickBusy.hidden = false;
+    syncToolbar();
+    try {
+        await batchDownload(paths, {
+            onProgress: (i, total) => { pickBusy.textContent = `批量下载 ${i}/${total}…`; },
+        });
+    } finally {
+        batchRunning = false;
+        pickBusy.hidden = true;
+        pickBusy.textContent = '';
+        syncToolbar();
+    }
+});
+
+/** 后台算完的校验码回写到对应行（按 data-path 比对，不拼选择器） */
+function updateRowHash(path, sha256) {
     if (!sha256) return;
     const cells = listEl.querySelectorAll('.fcell');
     for (const cell of cells) {
-        if (cell.dataset.filename !== filename) continue;
-        setHashBtn(cell.querySelector('.fhash'), sha256);
+        if (cell.dataset.path !== path) continue;
+        const btn = cell.querySelector('.fhash');
+        if (btn) setHashBtn(btn, sha256);
         return;
     }
 }
 
-/* ---------- 列表级哈希轮询 ----------
+/* ---------- 后台校验码轮询 ----------
  * /api/files 只把无记录的文件交给后台 worker 就立刻返回（当次 sha256 是 null），
  * 算完没人再问，行就永远停在「校验码未记录」。这里对仍带 .fresh 的行每 3 秒问一次
  * /api/file/hash；某一行拿到值就回写并停止再问它，全部有值后整只定时器停掉。
@@ -150,12 +310,12 @@ function startHashPoll() {
         const username = ctxRef.getUsername();
         if (!username) { hashPollTimer = null; return; }
         await Promise.all(cells.map(cell => {
-            const name = cell.dataset.filename;
-            return api.fileHash(username, name)
+            const path = cell.dataset.path;
+            return api.fileHash(username, path)
                 .then(info => {
                     if (!hashPollGen.is(gen)) return;
                     if (info && info.success && !info.computing && info.sha256) {
-                        updateRowHash(name, info.sha256);
+                        updateRowHash(path, info.sha256);
                     }
                 })
                 .catch(() => { /* 单次失败下一轮再试 */ });
@@ -173,29 +333,38 @@ let ctxRef = null;
 /* 文件直链：登录流程确认用户后调用，下一次列表渲染时定位并高亮（只消费一次） */
 let pendingHit = '';
 
-export function locateFile(filename) {
-    pendingHit = filename || '';
+export function locateFile(path) {
+    pendingHit = path || '';
 }
 
 const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-function hitRow(filename) {
+function hitRow(path) {
     const cell = Array.from(listEl.querySelectorAll('.fcell'))
-        .find(c => c.dataset.filename === filename);
+        .find(c => c.dataset.path === path);
     if (!cell) {
-        toast(`没找到「${filename}」，可能已被删除或改名`, 'error');
+        toast(`没找到「${path}」，可能已被删除或改名`, 'error');
         return;
+    }
+    let parent = cell.parentElement;
+    while (parent && parent !== listEl) {
+        if (parent.classList && parent.classList.contains('dcell')) {
+            parent.classList.remove('collapsed');
+            const chev = parent.querySelector('.dchev');
+            if (chev) chev.setAttribute('aria-expanded', 'true');
+        }
+        parent = parent.parentElement;
     }
     cell.scrollIntoView({ block: 'center', behavior: reduceMotion ? 'auto' : 'smooth' });
     cell.classList.add('is-hit');
     setTimeout(() => cell.classList.remove('is-hit'), 1400);
-    setTimeout(() => toast(`已定位：${filename}`, 'success'), reduceMotion ? 0 : 360);
+    setTimeout(() => toast(`已定位：${path}`, 'success'), reduceMotion ? 0 : 360);
 }
 
-function copyFileLink(filename) {
+function copyFileLink(path) {
     const username = ctxRef.getUsername();
     shareOrigin().then(origin => {
-        const url = `${origin}/?u=${encodeURIComponent(username)}&f=${encodeURIComponent(filename)}`;
+        const url = `${origin}/?u=${encodeURIComponent(username)}&f=${encodeURIComponent(path)}`;
         if (copyText(url)) toast('链接已复制', 'success');
         else toast('复制失败，请从地址栏手动复制', 'error');
     }).catch(err => toast('复制失败：' + err.message, 'error'));
@@ -203,53 +372,100 @@ function copyFileLink(filename) {
 
 export function loadFiles() {
     const username = ctxRef.getUsername();
-    if (!username) { stopHashPoll(); return Promise.resolve(); }
+    if (!username) {
+        stopHashPoll();
+        toolbar.hidden = true;
+        return Promise.resolve();
+    }
     return api.files(username)
         .then(data => {
             listEl.innerHTML = '';
+            selected.clear();
             const files = data.files || [];
             if (files.length === 0) {
                 listEl.innerHTML = '<div class="file-list-empty">池底空空 · 还没有文件</div>';
+                toolbar.hidden = true;
                 stopHashPoll();
+                zip.paintAll();
                 if (pendingHit) {
                     toast(`${username} 的文件列表是空的`, 'info');
                     pendingHit = '';
                 }
                 return;
             }
-            const frag = document.createDocumentFragment();
-            files.forEach(f => frag.appendChild(makeRow(f)));
-            listEl.appendChild(frag);
-            startHashPoll();   // 后台还没算完的行每 3 秒取一次，算完即停
+            const root = buildTree(files);
+            aggregate(root);
+            renderInto(root, listEl);
+            toolbar.hidden = false;
+            syncToolbar();
+            zip.paintAll();       // 用缓存状态先画一遍
+            zip.refreshNow();     // 再向服务端要一次最新的打包状态
+            startHashPoll();      // 后台还没算完的行每 3 秒取一次，算完即停
             if (pendingHit) {
-                const name = pendingHit;
+                const path = pendingHit;
                 pendingHit = '';
-                hitRow(name);
+                hitRow(path);
             }
         })
         .catch(err => toast('文件列表加载失败：' + err.message, 'error'));
 }
 
 listEl.addEventListener('click', e => {
+    // 先判文件行：文件可能挂在目录的 .dchildren 里，closest('.dcell') 也会命中祖先目录
     const cell = e.target.closest('.fcell');
-    if (!cell) return;
-    const filename = cell.dataset.filename;
-    if (e.target.closest('.dl')) ctxRef.startDownload(cell, filename);
-    else if (e.target.closest('.flink')) copyFileLink(filename);
-    else if (e.target.closest('.del')) removeFile(cell, filename);
-    else if (e.target.closest('.fhash')) openHashModal(filename, e.target.closest('.fhash'));
+    if (cell) {
+        const path = cell.dataset.path;
+        if (!path) return;
+        if (e.target.closest('.dl')) ctxRef.startDownload(cell, path);
+        else if (e.target.closest('.flink')) copyFileLink(path);
+        else if (e.target.closest('.del')) removeFile(cell, path);
+        else if (e.target.closest('.fhash')) openHashModal(path, e.target.closest('.fhash'));
+        return;
+    }
+    const dirCell = e.target.closest('.dcell');
+    if (!dirCell) return;
+    const path = dirCell.dataset.path;
+    if (e.target.closest('.dchev')) {
+        const collapsed = dirCell.classList.toggle('collapsed');
+        const chev = dirCell.querySelector('.dchev');
+        if (chev) chev.setAttribute('aria-expanded', String(!collapsed));
+    } else if (e.target.closest('.dpack')) {
+        zip.startBuild(path, e.target.closest('.dpack'));
+    } else if (e.target.closest('.zip-dl')) {
+        zip.downloadZip(path);
+    } else if (e.target.closest('.ddel')) {
+        removeDir(dirCell, path);
+    }
 });
 
-function removeFile(cell, filename) {
+function removeFile(cell, path) {
     confirmDialog({
         title: '删除文件',
-        body: `确定要删除 "${filename}" 吗？删除后不可恢复。`,
+        body: `确定要删除 "${path}" 吗？删除后不可恢复。`,
         okText: '删除',
-        onOk: () => api.remove(ctxRef.getUsername(), filename).then(data => {
+        onOk: () => api.remove(ctxRef.getUsername(), path).then(data => {
             if (!data.success) throw new Error(data.error || '未知错误');
             cell.classList.add('gone');
-            setTimeout(() => { cell.remove(); if (!listEl.querySelector('.fcell')) loadFiles(); }, 700);
-            toast('已删除: ' + filename, 'success');
+            setTimeout(loadFiles, 700);
+            toast('已删除: ' + path, 'success');
+        }).catch(err => {
+            toast('删除失败：' + err.message, 'error');
+            return false;
+        }),
+    });
+}
+
+function removeDir(cell, path) {
+    const count = Number(cell.dataset.files) || 0;
+    confirmDialog({
+        title: '删除目录',
+        body: `将递归删除「${path}」及其中的 ${count} 个文件，删除后不可恢复。`,
+        okText: '删除目录',
+        onOk: () => api.remove(ctxRef.getUsername(), path).then(data => {
+            if (!data.success) throw new Error(data.error || '未知错误');
+            cell.classList.add('gone');
+            setTimeout(loadFiles, 700);
+            toast(`已删除目录：${path}（${count} 个文件）`, 'success');
         }).catch(err => {
             toast('删除失败：' + err.message, 'error');
             return false;
@@ -261,15 +477,16 @@ function removeFile(cell, filename) {
 
 const hashReq = createGeneration();   // 每次打开弹窗领新号，旧轮询凭号作废
 
-function openHashModal(filename, trigger) {
+function openHashModal(path, trigger) {
     const valueInput = document.getElementById('hash-modal-value');
     const hint = document.getElementById('hash-modal-hint');
     const username = ctxRef.getUsername();
+    const name = basename(path);
 
     shareOrigin().then(origin => {
-        document.getElementById('hash-modal-file').textContent = filename;
-        document.getElementById('hash-modal-cmds').innerHTML = verifyCommands(filename);
-        document.getElementById('hash-modal-dl').innerHTML = downloadCommands(username, filename, origin);
+        document.getElementById('hash-modal-file').textContent = path;
+        document.getElementById('hash-modal-cmds').innerHTML = verifyCommands(name);
+        document.getElementById('hash-modal-dl').innerHTML = downloadCommands(username, path, origin);
         valueInput.value = '';
         valueInput.placeholder = '计算中…';
         hint.textContent = '正在获取校验码…';
@@ -279,7 +496,7 @@ function openHashModal(filename, trigger) {
 
         const reqId = hashReq.next();
         (function fetchHash() {
-            api.fileHash(username, filename)
+            api.fileHash(username, path)
                 .then(info => {
                     if (!hashReq.is(reqId) || modal.hidden) return;
                     if (!info.success) throw new Error(info.error || '获取失败');
@@ -289,7 +506,7 @@ function openHashModal(filename, trigger) {
                         return;
                     }
                     // 列表行停在"校验码未记录"是渲染时的快照，这里拿到值顺手回写
-                    updateRowHash(filename, info.sha256);
+                    updateRowHash(path, info.sha256);
                     valueInput.value = info.sha256;
                     valueInput.placeholder = '';
                     valueInput.focus();

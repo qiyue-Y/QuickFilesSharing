@@ -5,6 +5,7 @@ import * as hud from './hud.js';
 import * as files from './files.js';
 import * as upload from './upload.js';
 import * as download from './download.js';
+import * as zip from './zip.js';
 import * as board from './board.js';
 import * as login from './login.js';
 import * as transfer from './transfer.js';
@@ -66,6 +67,7 @@ document.querySelectorAll('.reveal').forEach(el => io.observe(el));
 
 hud.init(ctx);
 files.init(ctx);
+zip.init(ctx);
 upload.init(ctx);
 download.init(ctx);
 board.init(ctx);

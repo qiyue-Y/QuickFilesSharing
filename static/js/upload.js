@@ -1,5 +1,6 @@
 /* upload.js — 分片 4 路并行上传（裸 body + X-File-Id/X-Chunk-Index/X-File-Size，
- * 服务端按片偏移写同一个临时文件）批量队列 + 服务器磁盘预检 + 行内进度。 */
+ * 服务端按片偏移写同一个临时文件）批量队列 + 整文件夹上传 + 服务器磁盘预检 + 行内进度。
+ * 目录结构保留：每个文件带相对路径（webkitRelativePath），file_id 也把路径算进去。 */
 
 import { api, CHUNK_SIZE, PARALLEL_STREAMS, MAX_UPLOAD_SIZE } from './api.js';
 import { formatSize } from './format.js';
@@ -9,17 +10,18 @@ import { bindRowProgress } from './progress.js';
 import { acquire, release, cancelActive } from './transfer.js';
 
 const fileInput = document.getElementById('file-input');
+const dirInput = document.getElementById('dir-input');
 const listEl = document.getElementById('file-list');
 
 let ctxRef = null;
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-/** file_id 由 文件名|大小|lastModified 派生（FNV-1a 64bit，16 位 hex）：
- *  同一文件重复上传得到同一 id → 服务端 .uploads 里已收的分片可复用（断点续传）；
- *  任一属性变了就是新 id、从头传。纯十六进制满足后端 _FILE_ID_RE */
-function deriveFileId(file) {
-    const s = `${file.name}|${file.size}|${file.lastModified}`;
+/** file_id 由 相对路径|大小|lastModified 派生（FNV-1a 64bit，16 位 hex）：
+ *  同一文件重复上传得到同一 id → 断点续传可复用已收分片；
+ *  路径入参保证不同目录下同名同大小的文件不会串片。纯十六进制满足后端 _FILE_ID_RE */
+function deriveFileId(path, file) {
+    const s = `${path}|${file.size}|${file.lastModified}`;
     let h = 0xcbf29ce484222325n;
     const PRIME = 0x100000001b3n;
     const MASK = (1n << 64n) - 1n;
@@ -29,10 +31,73 @@ function deriveFileId(file) {
 
 /* ---------- 入口 ---------- */
 
+function itemsFromInput(input) {
+    return Array.from(input.files || []).map(file => ({
+        file,
+        path: file.webkitRelativePath || file.name,
+    }));
+}
+
 function onPick() {
-    const files = Array.from(fileInput.files || []);
+    const items = itemsFromInput(fileInput);
     fileInput.value = '';
-    if (files.length) uploadFiles(files);
+    if (items.length) uploadFiles(items);
+}
+
+function onPickDir() {
+    const items = itemsFromInput(dirInput);
+    dirInput.value = '';
+    if (items.length) uploadFiles(items);
+}
+
+/** 拖入的文件/文件夹 → {file, path}。Chromium 系用 entries 递归拿目录结构；
+ *  其它情况退回 dataTransfer.files（只有文件，没有目录） */
+async function collectDropped(dt) {
+    const roots = [];
+    if (dt.items) {
+        for (const item of Array.from(dt.items)) {
+            if (item.kind !== 'file' || !item.webkitGetAsEntry) continue;
+            const entry = item.webkitGetAsEntry();
+            if (entry) roots.push(entry);
+        }
+    }
+    if (roots.length === 0) {
+        return Array.from(dt.files || []).map(file => ({ file, path: file.name }));
+    }
+    const out = [];
+
+    const readAll = reader => new Promise((resolve, reject) => {
+        const acc = [];
+        const step = () => reader.readEntries(batch => {
+            if (!batch.length) { resolve(acc); return; }
+            acc.push(...batch);
+            step();
+        }, reject);
+        step();
+    });
+
+    const entryFile = entry => new Promise((resolve, reject) => entry.file(resolve, reject));
+
+    const walk = async (entry, prefix) => {
+        if (entry.isFile) {
+            const file = await entryFile(entry);
+            out.push({ file, path: prefix + file.name });
+            return;
+        }
+        if (!entry.isDirectory) return;
+        const children = await readAll(entry.createReader());
+        for (const child of children) await walk(child, prefix + entry.name + '/');
+    };
+
+    for (const entry of roots) {
+        if (entry.isFile) {
+            const file = await entryFile(entry);
+            out.push({ file, path: file.name });
+        } else {
+            await walk(entry, '');
+        }
+    }
+    return out;
 }
 
 /** 整页拖放：任何位置松手都进上传队列；不拦的话浏览器会直接打开文件顶掉页面 */
@@ -51,17 +116,23 @@ function initDrag() {
         if (e.relatedTarget) return;   // 只是穿梭到子元素，没出窗口
         document.body.classList.remove('dragging');
     });
-    document.addEventListener('drop', e => {
+    document.addEventListener('drop', async e => {
         document.body.classList.remove('dragging');
         if (!canDrop(e)) return;
         e.preventDefault();
         if (modalOpen()) return;
-        const files = Array.from(e.dataTransfer.files || []);
-        if (files.length) uploadFiles(files);
+        let items = [];
+        try {
+            items = await collectDropped(e.dataTransfer);
+        } catch (err) {
+            toast('读取拖入内容失败：' + err.message, 'error');
+            return;
+        }
+        if (items.length) uploadFiles(items);
     });
 }
 
-async function uploadFiles(files) {
+async function uploadFiles(items) {
     const username = ctxRef.getUsername();
     if (!username) { toast('请先登录', 'error'); return; }
 
@@ -69,7 +140,7 @@ async function uploadFiles(files) {
     try {
         const disk = await api.disk();
         if (disk.success) {
-            const totalBytes = files.reduce((s, f) => s + f.size, 0);
+            const totalBytes = items.reduce((s, it) => s + it.file.size, 0);
             const required = totalBytes * 1.05;
             if (disk.free < required) {
                 toast(`服务器剩余空间不足：本次约需 ${formatSize(required)}，当前可用 ${formatSize(disk.free)}`, 'error', 6000);
@@ -83,14 +154,14 @@ async function uploadFiles(files) {
 
     let ok = 0;
     let firstError = null;
-    for (let i = 0; i < files.length; i++) {
-        const file = files[i];
+    for (let i = 0; i < items.length; i++) {
+        const { file, path } = items[i];
         if (file.size > MAX_UPLOAD_SIZE) {
-            firstError = firstError || `${file.name}: 文件过大，最大支持 30GB`;
+            firstError = firstError || `${path}: 文件过大，最大支持 30GB`;
             continue;
         }
         try {
-            await uploadOne(file, { index: i + 1, total: files.length });
+            await uploadOne(file, path, { index: i + 1, total: items.length });
             ok++;
         } catch (err) {
             if (err && err.busy) { firstError = '已有传输进行中，批量上传已停止'; break; }
@@ -98,7 +169,7 @@ async function uploadFiles(files) {
             if (err && err.cancelled) { firstError = '上传已取消'; break; }
         }
     }
-    const failed = files.length - ok;
+    const failed = items.length - ok;
     if (ok && !failed) toast(`批量上传完成：成功 ${ok} 个文件`, 'success');
     else if (ok) toast(`成功 ${ok} 个，失败 ${failed} 个（首个原因：${firstError}）`, 'warn', 6000);
     else if (firstError) toast(firstError, 'error', 6000);
@@ -107,7 +178,7 @@ async function uploadFiles(files) {
 
 /* ---------- 单个文件 ---------- */
 
-function uploadOne(file, batch) {
+function uploadOne(file, path, batch) {
     const username = ctxRef.getUsername();
     const token = acquire('upload', username);
     if (!token) {
@@ -117,10 +188,10 @@ function uploadOne(file, batch) {
     }
 
     const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
-    const fileId = deriveFileId(file);
+    const fileId = deriveFileId(path, file);
     token.fileId = fileId;
 
-    const cell = makeRow({ name: file.name, size: file.size, mtime: 0, sha256: null });
+    const cell = makeRow({ path, label: path, size: file.size, mtime: 0, sha256: null, pickable: false });
     cell.classList.add('transferring', 'fresh-cell');
     cell.querySelector('.fsub').textContent = `${formatSize(file.size)} · 上传中`;
     listEl.insertBefore(cell, listEl.firstChild);
@@ -160,8 +231,8 @@ function uploadOne(file, batch) {
             xhr.addEventListener('abort', () => chunkReject(new Error('已取消')));
             // 取消可能发生在派发下一片的间隙：已取消就绝不再发新请求
             if (token.cancelled) { chunkReject(new Error('已取消')); return; }
-            // 裸 body：不拼 multipart，服务端省一次临时文件写+读；filename 仅进服务端日志
-            xhr.open('POST', api.chunkUploadUrl(username, file.name));
+            // 裸 body：不拼 multipart，服务端省一次临时文件写+读；path 仅进服务端日志与 meta
+            xhr.open('POST', api.chunkUploadUrl(username, path));
             xhr.setRequestHeader('X-File-Id', fileId);
             xhr.setRequestHeader('X-Chunk-Index', chunkIndex);
             xhr.setRequestHeader('X-File-Size', String(file.size));
@@ -220,7 +291,7 @@ function uploadOne(file, batch) {
                 return api.merge({
                     username,
                     file_id: fileId,
-                    filename: file.name,
+                    path,
                     total_chunks: totalChunks,
                 });
             })
@@ -228,7 +299,7 @@ function uploadOne(file, batch) {
                 release(token);
                 if (!data.success) throw new Error(data.error || '合并失败');
                 prog.finish();
-                resolve(data.filename);
+                resolve(data.path);
             })
             .catch(err => {
                 release(token);
@@ -242,5 +313,6 @@ function uploadOne(file, batch) {
 export function init(ctx) {
     ctxRef = ctx;
     fileInput.addEventListener('change', onPick);
+    dirInput.addEventListener('change', onPickDir);
     initDrag();
 }

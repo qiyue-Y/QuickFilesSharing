@@ -1,8 +1,10 @@
 """
 简易文件快传 + 共享留言板 HTTP 服务
 功能：用户按用户名进入后，可查看/下载/删除自己的文件，并在共享留言板上收发文本
+目录：支持整文件夹上传，文件库按目录树展示；目录可在服务端打包成 zip 下载
+     （打包进度全站可见，产物 24 小时清扫，目录一变即失效）
 存储：留言板为全员共享的一块板，存 clipboards/messages.db（SQLite，标准库）；
-     文件按用户隔离存 files/<用户名>/
+     文件按用户隔离存 files/<用户名>/（可含子目录），打包产物在 files/.zips/
 运行：python http_messages_share.py
 访问：http://localhost:5000（启动后自动打开浏览器；端口被旧实例占用时会拒绝启动）
 管理台：http://localhost:5000/admin（仅本机可开：改存储目录、清理用户文件、看日志）
@@ -17,6 +19,7 @@ from werkzeug.exceptions import HTTPException
 import hashlib
 import json
 import logging
+import mimetypes
 import queue
 import re
 import sqlite3
@@ -26,9 +29,14 @@ import time
 import shutil
 import subprocess
 import threading
+import uuid
 import webbrowser
+import zipfile
 from logging.handlers import RotatingFileHandler
 from urllib.parse import quote
+
+# Windows 注册表可能把 .js 的 Content Type 改成 text/plain，浏览器会按严格 MIME 拒绝执行 ES Module
+mimetypes.add_type('text/javascript', '.js')
 
 app = Flask(__name__)
 # 30GB 最大上传大小 (30 * 1024^3 字节)
@@ -209,15 +217,15 @@ _WIN_DEVICE_NAMES = {
 
 
 def safe_filename(filename):
-    """文件名校验：拒绝路径分隔符、..、隐藏文件（含 .hashes.json）、控制字符、
-    Windows 设备名、结尾点/空格（Windows 会静默归一化，导致哈希记录键对不上）、超长名；
-    非法返回 None"""
+    """文件名校验：拒绝路径分隔符、..、隐藏文件（含 .hashes.json）、控制字符、冒号
+    （Windows 上 name:stream 会静默写成 NTFS 数据流）、Windows 设备名、结尾点/空格
+    （Windows 会静默归一化，导致哈希记录键对不上）、超长名；非法返回 None"""
     if not filename:
         return None
     filename = str(filename).strip()
     if not filename or filename in (".", ".."):
         return None
-    if "/" in filename or "\\" in filename or filename.startswith("."):
+    if "/" in filename or "\\" in filename or ":" in filename or filename.startswith("."):
         return None
     if any(ord(c) < 32 for c in filename):
         return None
@@ -228,6 +236,59 @@ def safe_filename(filename):
     if len(filename) > 200:
         return None
     return filename
+
+
+RELPATH_MAX_CHARS = 200   # 相对路径总长：给 Windows 260 路径上限下的基础目录留余量
+RELPATH_MAX_DEPTH = 32    # 目录层数上限
+
+
+def safe_relpath(relpath):
+    """目录内相对路径校验：POSIX 风格 / 分段，每段过 safe_filename（挡掉 ..、隐藏段、
+    设备名、冒号等），另拒绝空段、首尾斜杠、总长与层数超限。非法返回 None"""
+    if not relpath:
+        return None
+    relpath = str(relpath).strip()
+    if not relpath or relpath.startswith("/") or relpath.endswith("/"):
+        return None
+    parts = relpath.split("/")
+    if len(parts) > RELPATH_MAX_DEPTH or len(relpath) > RELPATH_MAX_CHARS:
+        return None
+    if any(not part or safe_filename(part) is None for part in parts):
+        return None
+    return relpath
+
+
+def relpath_to_disk(user_dir, relpath):
+    """已通过 safe_relpath 的相对路径拼成磁盘路径（按段 join，不做字符串拼接）"""
+    return os.path.join(user_dir, *relpath.split("/")) if relpath else user_dir
+
+
+def relpath_from_disk(user_dir, full_path):
+    """磁盘路径转回 POSIX 风格相对路径（哈希记录与接口统一用这个口径）"""
+    return os.path.relpath(full_path, user_dir).replace(os.sep, "/")
+
+
+def request_relpath():
+    """取请求里的相对路径：path 优先，filename 回退（老 curl 命令只发根级文件名）。
+    非法返回 None；空也按非法处理，调用方统一挡"""
+    raw = request.args.get("path")
+    if raw is None:
+        raw = request.args.get("filename")
+    return safe_relpath(raw or "")
+
+
+def prune_empty_parents(user_dir, relpath):
+    """删除文件/目录后自底向上剪掉空父目录（用户根不动），列表里不留空壳目录"""
+    parent = relpath.rsplit("/", 1)[0] if "/" in relpath else ""
+    while parent:
+        parent_dir = relpath_to_disk(user_dir, parent)
+        try:
+            if not os.path.isdir(parent_dir) or os.listdir(parent_dir):
+                return
+            os.rmdir(parent_dir)
+        except OSError:
+            return
+        parent = parent.rsplit("/", 1)[0] if "/" in parent else ""
 
 
 def bad_request(error):
@@ -514,12 +575,14 @@ def exclusive_path(user_dir, filename):
         counter += 1
 
 
-def finalize_upload(username, file_id, original_filename, total_chunks):
-    """校验片齐全后把 data.bin 改名成最终文件，返回最终文件名。不齐/损坏抛 ValueError。
-    meta 在锁内确认齐全，改名是一次 os.replace（不再逐片复制，省掉一整轮读写）"""
+def finalize_upload(username, file_id, relpath, total_chunks):
+    """校验片齐全后把 data.bin 改名成最终文件，返回最终相对路径（重名可能被改名）。
+    不齐/损坏抛 ValueError。目录层按需创建；meta 在锁内确认齐全，改名是一次 os.replace"""
     upload_dir = upload_dir_path(username, file_id)
     if not os.path.isdir(upload_dir):
         raise ValueError("没有可合并的上传数据")
+    filename = relpath.rsplit("/", 1)[-1]
+    parent_rel = relpath.rsplit("/", 1)[0] if "/" in relpath else ""
 
     with upload_lock(username, file_id):
         meta = read_upload_meta(upload_dir)
@@ -551,8 +614,10 @@ def finalize_upload(username, file_id, original_filename, total_chunks):
 
         # 先 open('xb') 占名再 replace：并发同名时只覆盖自己刚占下的那个路径
         user_dir = get_user_files_dir(username)
+        parent_dir = relpath_to_disk(user_dir, parent_rel) if parent_rel else user_dir
+        os.makedirs(parent_dir, exist_ok=True)
         while True:
-            final_path = exclusive_path(user_dir, original_filename)
+            final_path = exclusive_path(parent_dir, filename)
             try:
                 open(final_path, "xb").close()
                 break
@@ -566,10 +631,10 @@ def finalize_upload(username, file_id, original_filename, total_chunks):
             except OSError:
                 pass
             raise
-        final_name = os.path.basename(final_path)
+        final_relpath = relpath_from_disk(user_dir, final_path)
 
     cleanup_upload(username, file_id)
-    return final_name
+    return final_relpath
 
 
 def hashes_path(user_dir):
@@ -611,26 +676,38 @@ def file_signature(file_path):
     return st.st_size, st.st_mtime
 
 
-def record_hash(user_dir, filename, digest, signature=None):
+def record_hash(user_dir, relpath, digest, signature=None):
     """记录文件的哈希，连同大小与修改时间一起存，供判断记录是否还有效。
     signature 传入计算前抓取的指纹：长耗时计算后绝不重新 stat，
     否则文件中途被换会把旧内容的哈希配上新签名，known_hash 判有效报错值"""
     if signature is None:
-        signature = file_signature(os.path.join(user_dir, filename))
+        signature = file_signature(relpath_to_disk(user_dir, relpath))
     if signature is None:
         return
     with _hash_lock:
         records = read_hashes(user_dir)
-        records[filename] = {HASH_ALGO: digest, "size": signature[0], "mtime": signature[1]}
+        records[relpath] = {HASH_ALGO: digest, "size": signature[0], "mtime": signature[1]}
         write_hashes(user_dir, records)
 
 
-def drop_hash(user_dir, filename):
+def drop_hash(user_dir, relpath):
     """删除文件时同步清理哈希记录"""
     with _hash_lock:
         records = read_hashes(user_dir)
-        if records.pop(filename, None) is None:
+        if records.pop(relpath, None) is None:
             return
+        write_hashes(user_dir, records)
+
+
+def drop_hashes_under(user_dir, relpath_prefix):
+    """删除目录时清掉该前缀下的全部哈希记录"""
+    with _hash_lock:
+        records = read_hashes(user_dir)
+        stale = [k for k in records if k == relpath_prefix or k.startswith(relpath_prefix + "/")]
+        if not stale:
+            return
+        for key in stale:
+            records.pop(key, None)
         write_hashes(user_dir, records)
 
 
@@ -655,10 +732,10 @@ def known_hash(record, signature):
     return record.get(HASH_ALGO)
 
 
-def get_known_hash(user_dir, filename):
-    """按文件名取有效的哈希记录，没有则返回 None"""
-    record = read_hashes(user_dir).get(filename)
-    return known_hash(record, file_signature(os.path.join(user_dir, filename)))
+def get_known_hash(user_dir, relpath):
+    """按相对路径取有效的哈希记录，没有则返回 None"""
+    record = read_hashes(user_dir).get(relpath)
+    return known_hash(record, file_signature(relpath_to_disk(user_dir, relpath)))
 
 
 def reconcile_hashes():
@@ -673,20 +750,25 @@ def reconcile_hashes():
             continue
         try:
             records = read_hashes(user_dir)
-            names = [n for n in os.listdir(user_dir) if not n.startswith(".")]
+            # 递归收集可见文件（跳过点开头目录/文件），键是 POSIX 相对路径
+            files = {}
+            for root, dirnames, filenames in os.walk(user_dir):
+                dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+                for name in filenames:
+                    if name.startswith("."):
+                        continue
+                    full = os.path.join(root, name)
+                    files[relpath_from_disk(user_dir, full)] = full
 
             # 删除的文件 → 清记录；无有效记录的文件 → 补算（hash_file 可能耗时几十秒，留在锁外）
-            gone = [name for name in records if name not in names]
+            gone = [name for name in records if name not in files]
             backfill = {}
-            for name in names:
-                full = os.path.join(user_dir, name)
-                if not os.path.isfile(full):
-                    continue
+            for relpath, full in files.items():
                 signature = file_signature(full)
-                if signature is None or known_hash(records.get(name), signature) is not None:
+                if signature is None or known_hash(records.get(relpath), signature) is not None:
                     continue
-                log.info("补算校验码: user=%s file=%s size=%s", username, name, human_size(signature[0]))
-                backfill[name] = {HASH_ALGO: hash_file(full), "size": signature[0], "mtime": signature[1]}
+                log.info("补算校验码: user=%s file=%s size=%s", username, relpath, human_size(signature[0]))
+                backfill[relpath] = {HASH_ALGO: hash_file(full), "size": signature[0], "mtime": signature[1]}
 
             if gone or backfill:
                 # 进锁后重读再合并写出：直接写手里这份旧快照会覆盖并发上传写入的新记录
@@ -759,6 +841,10 @@ def start_hash_reconcile():
         except Exception:
             log.exception("上传临时目录清扫失败")
         reconcile_hashes()
+        try:
+            reconcile_zips()
+        except Exception:
+            log.exception("zip 对账失败")
     threading.Thread(target=_maintenance, name="startup-maintenance", daemon=True).start()
 
 
@@ -773,8 +859,8 @@ _hash_queued = set()                 # (user_dir, filename) 防重复入队
 _hash_queued_lock = threading.Lock()
 
 
-def enqueue_hash(user_dir, filename):
-    key = (user_dir, filename)
+def enqueue_hash(user_dir, relpath):
+    key = (user_dir, relpath)
     with _hash_queued_lock:
         if key in _hash_queued:
             return
@@ -784,23 +870,23 @@ def enqueue_hash(user_dir, filename):
 
 def hash_worker_loop():
     while True:
-        user_dir, filename = _hash_queue.get()
+        user_dir, relpath = _hash_queue.get()
         try:
-            full = os.path.join(user_dir, filename)
+            full = relpath_to_disk(user_dir, relpath)
             signature = file_signature(full)
-            if signature is None or get_known_hash(user_dir, filename) is not None:
+            if signature is None or get_known_hash(user_dir, relpath) is not None:
                 continue             # 文件已消失，或启动对账/别的路径已算好
             started = time.monotonic()
-            log.info("后台计算校验码: file=%s size=%s", filename, human_size(signature[0]))
+            log.info("后台计算校验码: file=%s size=%s", relpath, human_size(signature[0]))
             digest = hash_file(full)
-            record_hash(user_dir, filename, digest, signature)
+            record_hash(user_dir, relpath, digest, signature)
             log.info("后台校验码完成: file=%s %s=%s 耗时=%.2fs",
-                     filename, HASH_ALGO, digest, time.monotonic() - started)
+                     relpath, HASH_ALGO, digest, time.monotonic() - started)
         except Exception:
             log.exception("后台计算校验码失败: %s", user_dir)
         finally:
             with _hash_queued_lock:
-                _hash_queued.discard((user_dir, filename))
+                _hash_queued.discard((user_dir, relpath))
 
 
 threading.Thread(target=hash_worker_loop, name="hash-worker", daemon=True).start()
@@ -812,6 +898,349 @@ def human_size(num_bytes):
         if num_bytes < 1024 or unit == "TB":
             return f"{num_bytes:.2f}{unit}" if unit != "B" else f"{num_bytes}B"
         num_bytes /= 1024
+
+
+# === 服务端打包 zip ===
+# 用户主动发起；单 worker 串行打包（磁盘友好），登记表落 files/.zips/registry.json，
+# 进度只在内存里高频更新、状态变化才写盘。五条对账链路见 docs/2026-11-30-spec-directory-zip.md §5.3。
+ZIP_ROOT_NAME = ".zips"
+ZIP_REGISTRY_NAME = "registry.json"
+ZIP_TTL_SECONDS = 24 * 3600      # 产物保留窗口，与上传临时目录清扫阈值一致
+_zip_lock = threading.Lock()
+_zip_queue = queue.Queue()
+_zip_jobs = {}                   # job_id -> 记录；启动时从 registry.json 恢复
+
+
+def zip_root_dir():
+    return os.path.join(FILES_DIR, ZIP_ROOT_NAME)
+
+
+def zip_user_dir(username):
+    return os.path.join(zip_root_dir(), username)
+
+
+def _zip_registry_path():
+    return os.path.join(zip_root_dir(), ZIP_REGISTRY_NAME)
+
+
+def load_zip_registry():
+    try:
+        with open(_zip_registry_path(), encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        log.warning("zip 登记表读取失败，按空处理: %s", _zip_registry_path())
+        return {}
+    jobs = data.get("jobs") if isinstance(data, dict) else None
+    return jobs if isinstance(jobs, dict) else {}
+
+
+def save_zip_registry_locked():
+    """原子写登记表；调用方必须持有 _zip_lock"""
+    try:
+        os.makedirs(zip_root_dir(), exist_ok=True)
+        path = _zip_registry_path()
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"version": 1, "jobs": _zip_jobs}, f, ensure_ascii=False, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except OSError:
+        log.exception("zip 登记表写入失败: %s", _zip_registry_path())
+
+
+def _zip_full_path(username, zip_name):
+    return os.path.join(zip_user_dir(username), zip_name) if username and zip_name else None
+
+
+def _safe_unlink(path):
+    if not path:
+        return
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        # Windows 下正被下载占用的 zip 删不掉，留给定时清扫重试
+        log.debug("zip 文件暂时删不掉，留待清扫: %s", path)
+
+
+def _zip_summary(job):
+    return {
+        "job_id": job.get("job_id"),
+        "path": job.get("path"),
+        "state": job.get("state"),
+        "progress": job.get("progress", 0),
+        "bytes_done": job.get("bytes_done", 0),
+        "bytes_total": job.get("bytes_total", 0),
+        "files_done": job.get("files_done", 0),
+        "files_total": job.get("files_total", 0),
+        "zip_size": job.get("zip_size"),
+        "error": job.get("error"),
+        "created": job.get("created"),
+        "finished": job.get("finished"),
+    }
+
+
+def iter_dir_files(user_dir, relpath):
+    """遍历目录内可见文件（跳过点开头文件/目录），产出 (目录内 posix 路径, 完整路径, stat)"""
+    base = relpath_to_disk(user_dir, relpath)
+    for root, dirnames, filenames in os.walk(base):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        for name in sorted(filenames):
+            if name.startswith("."):
+                continue
+            full = os.path.join(root, name)
+            try:
+                st = os.stat(full)
+            except OSError:
+                continue
+            yield relpath_from_disk(base, full), full, st
+
+
+def dir_fingerprint(user_dir, relpath):
+    """目录指纹：文件数 + 总字节 + 最大 mtime。打包前后、下载前各算一次做比对"""
+    files = total = 0
+    max_mtime = 0.0
+    for _inner, _full, st in iter_dir_files(user_dir, relpath):
+        files += 1
+        total += st.st_size
+        max_mtime = max(max_mtime, st.st_mtime)
+    return {"files": files, "bytes": total, "max_mtime": max_mtime}
+
+
+def invalidate_zips(username, changed_relpath):
+    """目录内容变化后调用：凡打包范围覆盖该路径（自身或祖先）的已完成 zip 一律失效并删产物"""
+    stale = []
+    with _zip_lock:
+        for job in _zip_jobs.values():
+            if job.get("user") != username or job.get("state") != "done":
+                continue
+            scope = job.get("path") or ""
+            if changed_relpath == scope or changed_relpath.startswith(scope + "/"):
+                job["state"] = "invalid"
+                job["error"] = "目录已更新"
+                job["finished"] = job.get("finished") or time.time()
+                stale.append(job.get("zip_name"))
+        if stale:
+            save_zip_registry_locked()
+    for name in stale:
+        _safe_unlink(_zip_full_path(username, name))
+    if stale:
+        log.info("zip 失效: user=%s changed=%s 条数=%d", username, changed_relpath, len(stale))
+
+
+def _zip_job_fail(job_id, error):
+    with _zip_lock:
+        job = _zip_jobs.get(job_id)
+        if job is None:
+            return
+        job["state"] = "failed"
+        job["error"] = error
+        job["finished"] = time.time()
+        save_zip_registry_locked()
+
+
+def _run_zip_job(job_id):
+    with _zip_lock:
+        job = _zip_jobs.get(job_id)
+        if job is None or job.get("state") != "queued":
+            return
+        user, relpath = job["user"], job["path"]
+    try:
+        user_dir = get_user_files_dir(user)
+        target = relpath_to_disk(user_dir, relpath)
+        if not os.path.isdir(target):
+            _zip_job_fail(job_id, "目录不存在")
+            return
+        start_fp = dir_fingerprint(user_dir, relpath)
+        if start_fp["files"] == 0:
+            _zip_job_fail(job_id, "目录是空的，没有可打包的文件")
+            return
+        free = shutil.disk_usage(FILES_DIR).free
+        if free < start_fp["bytes"] * 1.05:
+            _zip_job_fail(job_id, f"磁盘剩余空间不足（打包约需 {human_size(start_fp['bytes'])}，可用 {human_size(free)}）")
+            return
+        with _zip_lock:
+            job = _zip_jobs.get(job_id)
+            if job is None:
+                return
+            job.update(state="building", progress=0, bytes_done=0, files_done=0,
+                       bytes_total=start_fp["bytes"], files_total=start_fp["files"],
+                       fingerprint=start_fp, error=None)
+            save_zip_registry_locked()
+
+        os.makedirs(zip_user_dir(user), exist_ok=True)
+        zip_name = f"{job_id}.zip"
+        part_path = os.path.join(zip_user_dir(user), zip_name + ".part")
+        final_path = os.path.join(zip_user_dir(user), zip_name)
+        top = relpath.rsplit("/", 1)[-1]   # zip 内顶层文件夹名，解压即还原
+        started = time.monotonic()
+        done_bytes = done_files = 0
+        with zipfile.ZipFile(part_path, "w", zipfile.ZIP_STORED) as zf:
+            for inner, full, st in iter_dir_files(user_dir, relpath):
+                zf.write(full, arcname=f"{top}/{inner}")
+                done_bytes += st.st_size
+                done_files += 1
+                with _zip_lock:
+                    job = _zip_jobs.get(job_id)
+                    if job is None:
+                        raise RuntimeError("打包任务已被移除")
+                    job["bytes_done"] = done_bytes
+                    job["files_done"] = done_files
+                    job["progress"] = (round(done_bytes * 100 / start_fp["bytes"], 1)
+                                       if start_fp["bytes"] else 100)
+        with open(part_path, "rb+") as f:
+            os.fsync(f.fileno())
+        if dir_fingerprint(user_dir, relpath) != start_fp:
+            _safe_unlink(part_path)
+            _zip_job_fail(job_id, "打包期间目录发生变化，请重试")
+            log.warning("zip 打包期间目录变化，本次作废: user=%s path=%s", user, relpath)
+            return
+        os.replace(part_path, final_path)
+        zip_size = os.path.getsize(final_path)
+        with _zip_lock:
+            job = _zip_jobs.get(job_id)
+            if job is None:
+                _safe_unlink(final_path)
+                return
+            job.update(state="done", progress=100, bytes_done=done_bytes, files_done=done_files,
+                       zip_name=zip_name, zip_size=zip_size, fingerprint=start_fp,
+                       finished=time.time(), error=None)
+            save_zip_registry_locked()
+        elapsed = time.monotonic() - started
+        log.info("zip 打包完成: user=%s path=%s files=%d size=%s 耗时=%.2fs 均速=%.1fMB/s",
+                 user, relpath, done_files, human_size(zip_size), elapsed,
+                 done_bytes / 1048576 / elapsed if elapsed > 0 else 0)
+    except Exception:
+        log.exception("zip 打包失败: job=%s", job_id)
+        with _zip_lock:
+            job = _zip_jobs.get(job_id) or {}
+        user = job.get("user")
+        if user:
+            _safe_unlink(os.path.join(zip_user_dir(user), f"{job_id}.zip.part"))
+        _zip_job_fail(job_id, "打包失败，详情见服务端日志")
+
+
+def zip_worker_loop():
+    while True:
+        job_id = _zip_queue.get()
+        try:
+            _run_zip_job(job_id)
+        except Exception:
+            log.exception("zip worker 异常: job=%s", job_id)
+        finally:
+            _zip_queue.task_done()
+
+
+def reconcile_zips():
+    """启动对账：死任务清掉、done 逐条验 zip/目录/指纹，孤儿产物删除。
+    整个过程持锁做，避免和启动后新入队的任务互相覆盖"""
+    keep = {}
+    referenced = set()
+    changed = False
+    with _zip_lock:
+        jobs = load_zip_registry()
+        for job_id, job in jobs.items():
+            if not isinstance(job, dict):
+                changed = True
+                continue
+            state = job.get("state")
+            user, relpath, zip_name = job.get("user"), job.get("path"), job.get("zip_name")
+            if not user or not relpath or safe_relpath(relpath) is None:
+                changed = True
+                continue
+            if state in ("queued", "building"):
+                # 进程重启后没人再推进它，按失败清掉；.part 一并删除
+                _safe_unlink(_zip_full_path(user, f"{job_id}.zip.part"))
+                changed = True
+                continue
+            zip_full = _zip_full_path(user, zip_name)
+            user_dir = os.path.join(FILES_DIR, user)
+            target = relpath_to_disk(user_dir, relpath)
+            if state == "done":
+                if not zip_full or not os.path.isfile(zip_full) or not os.path.isdir(target):
+                    job["state"] = "invalid"
+                    job["error"] = "zip 或目录已不存在"
+                    _safe_unlink(zip_full)
+                    changed = True
+                elif dir_fingerprint(user_dir, relpath) != job.get("fingerprint"):
+                    job["state"] = "invalid"
+                    job["error"] = "目录已更新"
+                    _safe_unlink(zip_full)
+                    changed = True
+            elif state == "invalid":
+                _safe_unlink(zip_full)
+            if job.get("zip_name"):
+                referenced.add((user, job["zip_name"]))
+            keep[job_id] = job
+        root = zip_root_dir()
+        if os.path.isdir(root):
+            for user in os.listdir(root):
+                udir = os.path.join(root, user)
+                if user == ZIP_REGISTRY_NAME or not os.path.isdir(udir):
+                    continue
+                for name in os.listdir(udir):
+                    if (user, name) not in referenced:
+                        _safe_unlink(os.path.join(udir, name))
+                        changed = True
+        _zip_jobs.clear()
+        _zip_jobs.update(keep)
+        if changed:
+            save_zip_registry_locked()
+    if changed:
+        log.info("zip 对账完成: 保留 %d 条记录", len(keep))
+
+
+def sweep_zip_artifacts(max_age=ZIP_TTL_SECONDS):
+    """定时清扫：过期记录连产物删除；无主文件（含 .part 残留）删除；被占用的下轮再试"""
+    now = time.time()
+    removed = 0
+    with _zip_lock:
+        for job_id, job in list(_zip_jobs.items()):
+            if job.get("state") in ("queued", "building"):
+                continue
+            ts = job.get("finished") or job.get("created") or 0
+            if now - ts <= max_age:
+                continue
+            _safe_unlink(_zip_full_path(job.get("user"), job.get("zip_name")))
+            _zip_jobs.pop(job_id, None)
+            removed += 1
+        if removed:
+            save_zip_registry_locked()
+        referenced = set()
+        for job in _zip_jobs.values():
+            user = job.get("user")
+            if job.get("zip_name"):
+                referenced.add((user, job["zip_name"]))
+            referenced.add((user, f"{job.get('job_id')}.zip.part"))
+    root = zip_root_dir()
+    if os.path.isdir(root):
+        for user in os.listdir(root):
+            udir = os.path.join(root, user)
+            if user == ZIP_REGISTRY_NAME or not os.path.isdir(udir):
+                continue
+            for name in os.listdir(udir):
+                if (user, name) not in referenced:
+                    _safe_unlink(os.path.join(udir, name))
+    if removed:
+        log.info("zip 清扫: 删除过期记录 %d 条", removed)
+
+
+def zip_maintenance_loop():
+    while True:
+        time.sleep(3600)
+        try:
+            sweep_zip_artifacts()
+        except Exception:
+            log.exception("zip 定时清扫失败")
+
+
+_zip_jobs.update(load_zip_registry())
+threading.Thread(target=zip_worker_loop, name="zip-worker", daemon=True).start()
+threading.Thread(target=zip_maintenance_loop, name="zip-maintenance", daemon=True).start()
 
 
 _LOCAL_ADDRS = {"127.0.0.1", "::1", "::ffff:127.0.0.1"}
@@ -852,7 +1281,7 @@ def _request_end(resp):
         resp.headers["Cache-Control"] = "no-store"
     # 分片级请求量大（30GB ≈ 960 条），降为 DEBUG；关键事件（完成/取消/中断）仍为 INFO
     # 管理台的日志轮询与重启探活同样降噪，否则日志里全是它们自己
-    _quiet = ("/api/upload/chunk", "/api/download/chunk", "/api/admin/logs", "/api/ping")
+    _quiet = ("/api/upload/chunk", "/api/download/chunk", "/api/admin/logs", "/api/ping", "/api/zip/jobs")
     log_fn = log.debug if request.path in _quiet else log.info
     log_fn(
         "%s %s %s -> %s %s %.2fs%s",
@@ -935,43 +1364,46 @@ def delete_board():
 def file_info():
     """获取文件大小与校验码（用于分片下载规划）"""
     username = normalize_username(request.args.get('username', 'default'))
-    filename = safe_filename(request.args.get('filename', ''))
-    if username is None or filename is None:
+    relpath = request_relpath()
+    if username is None or not relpath:
         return bad_request("参数不合法")
     user_dir = get_user_files_dir(username)
-    file_path = os.path.join(user_dir, filename)
+    file_path = relpath_to_disk(user_dir, relpath)
 
-    if not os.path.exists(file_path):
-        log.warning("文件信息查询失败(不存在): user=%s file=%s", username, filename)
+    if not os.path.isfile(file_path):
+        log.warning("文件信息查询失败(不存在): user=%s file=%s", username, relpath)
         return jsonify({"success": False, "error": "文件不存在"}), 404
 
     file_size = os.path.getsize(file_path)
-    digest = get_known_hash(user_dir, filename)
-    log.info("文件信息: user=%s file=%s size=%s %s=%s", username, filename, human_size(file_size), HASH_ALGO, digest or "未记录")
-    return jsonify({"success": True, "size": file_size, "name": filename, HASH_ALGO: digest})
+    digest = get_known_hash(user_dir, relpath)
+    log.info("文件信息: user=%s file=%s size=%s %s=%s", username, relpath, human_size(file_size), HASH_ALGO, digest or "未记录")
+    return jsonify({"success": True, "size": file_size, "path": relpath,
+                    "name": relpath.rsplit('/', 1)[-1], HASH_ALGO: digest})
 
 
 @app.route('/api/file/hash', methods=['GET'])
 def file_hash():
     """获取文件校验码；无记录时入队交后台计算并返回 computing，请求线程不整读文件"""
     username = normalize_username(request.args.get('username', 'default'))
-    filename = safe_filename(request.args.get('filename', ''))
-    if username is None or filename is None:
+    relpath = request_relpath()
+    if username is None or not relpath:
         return bad_request("参数不合法")
     user_dir = get_user_files_dir(username)
-    file_path = os.path.join(user_dir, filename)
+    file_path = relpath_to_disk(user_dir, relpath)
 
     if not os.path.isfile(file_path):
-        log.warning("校验码查询失败(文件不存在): user=%s file=%s", username, filename)
+        log.warning("校验码查询失败(文件不存在): user=%s file=%s", username, relpath)
         return jsonify({"success": False, "error": "文件不存在"}), 404
 
     file_size = os.path.getsize(file_path)
-    digest = get_known_hash(user_dir, filename)
+    digest = get_known_hash(user_dir, relpath)
     if digest is None:
-        enqueue_hash(user_dir, filename)
-        log.info("校验码未就绪，转后台计算: user=%s file=%s size=%s", username, filename, human_size(file_size))
-        return jsonify({"success": True, "name": filename, "size": file_size, HASH_ALGO: None, "computing": True})
-    return jsonify({"success": True, "name": filename, "size": file_size, HASH_ALGO: digest})
+        enqueue_hash(user_dir, relpath)
+        log.info("校验码未就绪，转后台计算: user=%s file=%s size=%s", username, relpath, human_size(file_size))
+        return jsonify({"success": True, "path": relpath, "name": relpath.rsplit('/', 1)[-1],
+                        "size": file_size, HASH_ALGO: None, "computing": True})
+    return jsonify({"success": True, "path": relpath, "name": relpath.rsplit('/', 1)[-1],
+                    "size": file_size, HASH_ALGO: digest})
 
 
 @app.route('/api/upload/chunk', methods=['POST'])
@@ -979,15 +1411,15 @@ def upload_chunk():
     """接收单个分片，按 index*CHUNK_SIZE 偏移写进同一个 data.bin。
     数据写在锁外（4 路真正并行），只有 meta.json 的读改写被同一 file_id 的锁串行化"""
     try:
-        # username 走 query（可能含中文，请求头只允许 latin-1）；file_id/index/size 为 ASCII 走头
+        # username/path 走 query（可能含中文，请求头只允许 latin-1）；file_id/index/size 为 ASCII 走头
         username = normalize_username(request.args.get('username', 'default'))
         file_id = request.headers.get('X-File-Id', '')
         chunk_index = request.headers.get('X-Chunk-Index', '0')
         file_size_raw = request.headers.get('X-File-Size', '')
-        # 原文件名也只进 query，且仅用于日志与 meta.json，绝不参与拼路径
-        display_name = safe_filename(request.args.get('filename', '')) or "?"
+        # 相对路径只进 query，仅用于日志与 meta.json，落盘时才按段拼接
+        display_name = request_relpath()
 
-        if username is None or not _FILE_ID_RE.match(file_id or ''):
+        if username is None or not display_name or not _FILE_ID_RE.match(file_id or ''):
             return bad_request("参数不合法")
         try:
             idx = int(chunk_index)
@@ -1054,31 +1486,33 @@ def upload_merge():
         data = request.json
         username = normalize_username(data.get('username', 'default'))
         file_id = data.get('file_id', '')
-        original_filename = safe_filename(data.get('filename', 'untitled'))
+        relpath = safe_relpath(data.get('path') or data.get('filename') or '')
 
-        if username is None or not original_filename or not _FILE_ID_RE.match(file_id or ''):
+        if username is None or not relpath or not _FILE_ID_RE.match(file_id or ''):
             return bad_request("参数不合法")
         total_chunks = data.get('total_chunks')
         # 上限 4096：30GB/32MB 分片只有 960 片；无上限时 list(range(total_chunks)) 会被恶意大值撑爆内存
         if not isinstance(total_chunks, int) or not (1 <= total_chunks <= 4096):
             return bad_request("total_chunks 缺失或超出范围")
 
-        log.info("开始完成上传: user=%s file=%s file_id=%s", username, original_filename, file_id)
+        log.info("开始完成上传: user=%s file=%s file_id=%s", username, relpath, file_id)
         user_dir = get_user_files_dir(username)
         try:
-            final_name = finalize_upload(username, file_id, original_filename, total_chunks)
+            final_relpath = finalize_upload(username, file_id, relpath, total_chunks)
         except ValueError as e:
             cleanup_upload(username, file_id)
             log.warning("完成上传被拒(分片不齐): user=%s file=%s file_id=%s: %s",
-                        username, original_filename, file_id, e)
+                        username, relpath, file_id, e)
             return bad_request(str(e))
-        final_size = os.path.getsize(os.path.join(user_dir, final_name))
-        enqueue_hash(user_dir, final_name)   # 哈希转后台算，不占这次上传的等待时间
+        final_size = os.path.getsize(relpath_to_disk(user_dir, final_relpath))
+        enqueue_hash(user_dir, final_relpath)   # 哈希转后台算，不占这次上传的等待时间
+        invalidate_zips(username, final_relpath)   # 目录内容变了，已有 zip 失效
         log.info(
             "上传完成: user=%s file=%s size=%s 耗时=%.2fs (校验码转后台计算)",
-            username, final_name, human_size(final_size), time.monotonic() - started
+            username, final_relpath, human_size(final_size), time.monotonic() - started
         )
-        return jsonify({"success": True, "filename": final_name, HASH_ALGO: None, "hash_pending": True})
+        return jsonify({"success": True, "path": final_relpath, "filename": final_relpath.rsplit('/', 1)[-1],
+                        HASH_ALGO: None, "hash_pending": True})
     except Exception:
         log.exception("完成上传失败: %s", request.full_path.rstrip("?"))
         return jsonify({"success": False, "error": "完成上传失败，详情见服务端日志"})
@@ -1130,16 +1564,16 @@ def upload_abort():
 def download_chunk():
     """支持 Range 的分片下载"""
     username = normalize_username(request.args.get('username', 'default'))
-    filename = safe_filename(request.args.get('filename', ''))
-    if username is None or filename is None:
+    relpath = request_relpath()
+    if username is None or not relpath:
         return bad_request("参数不合法")
     token = download_token()
     user_dir = get_user_files_dir(username)
-    file_path = os.path.join(user_dir, filename)
+    file_path = relpath_to_disk(user_dir, relpath)
 
-    if not os.path.exists(file_path):
+    if not os.path.isfile(file_path):
         log.warning("下载失败(文件不存在): user=%s file=%s token=%s from=%s",
-                    username, filename, token, request.remote_addr)
+                    username, relpath, token, request.remote_addr)
         return jsonify({"error": "文件不存在"}), 404
 
     file_size = os.path.getsize(file_path)
@@ -1148,11 +1582,11 @@ def download_chunk():
     if not range_header:
         # 无 Range 头则返回整个文件（兜底）
         log.info("整文件下载: user=%s file=%s size=%s token=%s from=%s",
-                 username, filename, human_size(file_size), token, request.remote_addr)
+                 username, relpath, human_size(file_size), token, request.remote_addr)
         resp = send_file(
             file_path,
             as_attachment=True,
-            download_name=filename,
+            download_name=os.path.basename(file_path),
             mimetype='application/octet-stream'
         )
         resp.headers['Accept-Ranges'] = 'bytes'
@@ -1182,7 +1616,7 @@ def download_chunk():
     if start < 0 or start >= file_size or start > end:
         log.warning(
             "下载越界(416): user=%s file=%s size=%s Range=%s token=%s from=%s",
-            username, filename, human_size(file_size), range_header, token, request.remote_addr
+            username, relpath, human_size(file_size), range_header, token, request.remote_addr
         )
         return Response(status=416)
 
@@ -1191,7 +1625,7 @@ def download_chunk():
 
     # 生成器在请求上下文之外执行，先把日志需要的字段取出来
     client_ip = request.remote_addr
-    key = _dl_begin(token, username, filename, file_size, client_ip,
+    key = _dl_begin(token, username, relpath, file_size, client_ip,
                     getattr(g, "request_start", None) or time.monotonic())
 
     # 流式发送指定范围，使用大缓冲区
@@ -1215,13 +1649,13 @@ def download_chunk():
                 # 客户端提前断开（关页面/内存不足导致中止）会在这里暴露出来
                 log.warning(
                     "下载中断: user=%s file=%s start=%d 已发送=%s/期望=%s token=%s from=%s",
-                    username, filename, start, human_size(sent), human_size(length), token, client_ip
+                    username, relpath, start, human_size(sent), human_size(length), token, client_ip
                 )
             else:
                 # after_request 记不到响应体耗时（0.0x s），真吞吐在这里记
                 log.info(
                     "分片下载完成: user=%s file=%s start=%d 已发送=%s 耗时=%.2fs 均速=%.1fMB/s token=%s from=%s",
-                    username, filename, start, human_size(sent), elapsed,
+                    username, relpath, start, human_size(sent), elapsed,
                     sent / 1048576 / elapsed if elapsed > 0 else 0, token, client_ip
                 )
                 _dl_finish(key, start, end)
@@ -1231,9 +1665,10 @@ def download_chunk():
     resp.headers['Content-Length'] = str(length)
     resp.headers['Accept-Ranges'] = 'bytes'
     # RFC 5987：中文等非 ASCII 文件名需百分号编码进 filename*，否则 HTTP 头用 latin-1 编码会崩
-    ascii_fallback = filename.encode("ascii", "ignore").decode("ascii") or "download"
+    basename = os.path.basename(file_path)
+    ascii_fallback = basename.encode("ascii", "ignore").decode("ascii") or "download"
     resp.headers['Content-Disposition'] = (
-        f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{quote(filename)}"
+        f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{quote(basename)}"
     )
     return resp
 
@@ -1261,30 +1696,32 @@ def server_addr():
 
 @app.route('/api/files', methods=['GET'])
 def list_files():
-    """获取用户的文件列表（含文件大小与校验码，排除隐藏文件）"""
+    """获取用户的文件列表（递归含子目录，排除点开头的临时/隐藏项）"""
     username = normalize_username(request.args.get('username', 'default'))
     if username is None:
         return bad_request("用户名不合法")
     user_dir = get_user_files_dir(username)
     records = read_hashes(user_dir)
     result = []
-    for name in os.listdir(user_dir):
-        full = os.path.join(user_dir, name)
-        # 跳过上传临时目录、哈希记录等隐藏文件
-        if name.startswith('.'):
-            continue
-        if os.path.isfile(full):
+    for root, dirnames, filenames in os.walk(user_dir):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith('.'))
+        for name in sorted(filenames):
+            if name.startswith('.'):
+                continue
+            full = os.path.join(root, name)
+            relpath = relpath_from_disk(user_dir, full)
             signature = file_signature(full)
-            digest = known_hash(records.get(name), signature)
+            digest = known_hash(records.get(relpath), signature)
             if digest is None:
-                enqueue_hash(user_dir, name)   # 搭 listdir 的便车，交给后台 worker 补算
+                enqueue_hash(user_dir, relpath)   # 搭遍历的便车，交给后台 worker 补算
             result.append({
+                "path": relpath,
                 "name": name,
                 "size": signature[0] if signature else 0,
                 "mtime": signature[1] if signature else 0,
                 HASH_ALGO: digest,
             })
-    result.sort(key=lambda x: x["name"])
+    result.sort(key=lambda x: x["path"])
     return jsonify({"files": result})
 
 
@@ -1292,46 +1729,189 @@ def list_files():
 def download_file():
     """下载文件（>1GB 交给浏览器下载管理器；每次请求都记 ip / 用户名 / token）"""
     username = normalize_username(request.args.get('username', 'default'))
-    filename = safe_filename(request.args.get('filename', ''))
-    if username is None or filename is None:
+    relpath = request_relpath()
+    if username is None or not relpath:
         return bad_request("参数不合法")
     token = download_token()
     user_dir = get_user_files_dir(username)
-    file_path = os.path.join(user_dir, filename)
-    if not os.path.exists(file_path):
+    file_path = relpath_to_disk(user_dir, relpath)
+    if not os.path.isfile(file_path):
         log.warning("下载失败(文件不存在): user=%s file=%s token=%s from=%s",
-                    username, filename, token, request.remote_addr)
+                    username, relpath, token, request.remote_addr)
         return jsonify({"error": "文件不存在"}), 404
     log.info("整文件下载(浏览器): user=%s file=%s size=%s token=%s from=%s",
-             username, filename, human_size(os.path.getsize(file_path)), token, request.remote_addr)
-    return send_from_directory(user_dir, filename, as_attachment=True)
+             username, relpath, human_size(os.path.getsize(file_path)), token, request.remote_addr)
+    return send_from_directory(os.path.dirname(file_path), os.path.basename(file_path), as_attachment=True)
 
 
 @app.route('/api/delete', methods=['POST'])
 def delete_file():
-    """删除文件"""
+    """删除文件或目录（目录递归删除）"""
     try:
         data = request.json
         username = normalize_username(data.get('username', 'default'))
-        filename = safe_filename(data.get('filename', ''))
-        if username is None or filename is None:
+        relpath = safe_relpath(data.get('path') or data.get('filename') or '')
+        if username is None or not relpath:
             return bad_request("参数不合法")
 
         user_dir = get_user_files_dir(username)
-        file_path = os.path.join(user_dir, filename)
-        
-        if os.path.exists(file_path):
-            os.remove(file_path)
-            drop_hash(user_dir, filename)
-            log.info("删除文件: user=%s file=%s", username, filename)
+        target = relpath_to_disk(user_dir, relpath)
+
+        if os.path.isdir(target):
+            count = sum(len(files) for _root, _dirs, files in os.walk(target))
+            failed = []
+
+            def _on_error(_func, path, _exc):
+                failed.append(os.path.relpath(path, user_dir))
+
+            # 哈希线程/杀毒软件可能正握着文件（Windows 删不掉），短重试等句柄松手
+            for _attempt in range(5):
+                failed = []
+                shutil.rmtree(target, onexc=_on_error)
+                if not failed:
+                    break
+                time.sleep(0.2)
+            if failed:
+                log.warning("删除目录部分失败: user=%s path=%s 失败条目=%s", username, relpath, failed[:10])
+                return jsonify({"success": False, "error": "有文件正在使用或权限不足", "failed": failed})
+            drop_hashes_under(user_dir, relpath)
+            prune_empty_parents(user_dir, relpath)
+            invalidate_zips(username, relpath)
+            log.info("删除目录: user=%s path=%s files=%d", username, relpath, count)
+            return jsonify({"success": True, "deleted_files": count})
+
+        if os.path.isfile(target):
+            removed = False
+            for _attempt in range(5):
+                try:
+                    os.remove(target)
+                    removed = True
+                    break
+                except FileNotFoundError:
+                    break
+                except PermissionError:
+                    time.sleep(0.2)   # 哈希线程刚打开该文件时等它读完
+            if not removed and os.path.exists(target):
+                log.warning("删除文件失败(仍被占用): user=%s file=%s", username, relpath)
+                return jsonify({"success": False, "error": "文件正在使用，请稍后再试"}), 409
+            drop_hash(user_dir, relpath)
+            prune_empty_parents(user_dir, relpath)
+            invalidate_zips(username, relpath)
+            log.info("删除文件: user=%s file=%s", username, relpath)
             return jsonify({"success": True})
-        else:
-            log.warning("删除失败(文件不存在): user=%s file=%s", username, filename)
-            return jsonify({"success": False, "error": "文件不存在"})
+
+        log.warning("删除失败(不存在): user=%s file=%s", username, relpath)
+        return jsonify({"success": False, "error": "文件不存在"})
     except Exception:
         log.exception("删除文件异常: %s", request.full_path.rstrip("?"))
         return jsonify({"success": False, "error": "删除失败，详情见服务端日志"})
 
+
+@app.route('/api/zip/build', methods=['POST'])
+def zip_build():
+    """用户主动发起目录打包：已有有效 zip 直接复用，打包中返回当前任务"""
+    try:
+        data = request.json or {}
+        username = normalize_username(data.get('username', 'default'))
+        relpath = safe_relpath(data.get('path') or '')
+        if username is None or not relpath:
+            return bad_request("参数不合法")
+        user_dir = get_user_files_dir(username)
+        if not os.path.isdir(relpath_to_disk(user_dir, relpath)):
+            return jsonify({"success": False, "error": "目录不存在"}), 404
+        fp = dir_fingerprint(user_dir, relpath)
+        if fp["files"] == 0:
+            return bad_request("目录是空的，没有可打包的文件")
+        free = shutil.disk_usage(FILES_DIR).free
+        if free < fp["bytes"] * 1.05:
+            return jsonify({
+                "success": False,
+                "error": f"磁盘剩余空间不足（打包约需 {human_size(fp['bytes'])}，当前可用 {human_size(free)}）",
+            }), 400
+
+        with _zip_lock:
+            same = [j for j in _zip_jobs.values()
+                    if j.get("user") == username and j.get("path") == relpath]
+            for job in same:
+                if job.get("state") in ("queued", "building"):
+                    return jsonify({"success": True, "job": _zip_summary(job)})
+                if job.get("state") == "done" and job.get("fingerprint") == fp:
+                    return jsonify({"success": True, "job": _zip_summary(job)})
+                if job.get("state") == "done":
+                    job["state"] = "invalid"
+                    job["error"] = "目录已更新"
+            # 同一目录只留一条记录：旧任务（含失效/失败）连同产物一起清掉
+            for job in same:
+                _safe_unlink(_zip_full_path(username, job.get("zip_name")))
+                _zip_jobs.pop(job.get("job_id"), None)
+            job_id = uuid.uuid4().hex[:12]
+            job = {
+                "job_id": job_id, "user": username, "path": relpath,
+                "state": "queued", "progress": 0, "bytes_done": 0,
+                "bytes_total": fp["bytes"], "files_done": 0, "files_total": fp["files"],
+                "zip_name": None, "zip_size": None, "fingerprint": fp,
+                "created": time.time(), "finished": None, "error": None,
+            }
+            _zip_jobs[job_id] = job
+            save_zip_registry_locked()
+            summary = _zip_summary(job)
+        _zip_queue.put(job_id)
+        log.info("zip 打包入队: user=%s path=%s files=%d bytes=%s",
+                 username, relpath, fp["files"], human_size(fp["bytes"]))
+        return jsonify({"success": True, "job": summary})
+    except Exception:
+        log.exception("zip 打包请求失败: %s", request.full_path.rstrip("?"))
+        return jsonify({"success": False, "error": "打包请求失败，详情见服务端日志"}), 500
+
+
+@app.route('/api/zip/jobs', methods=['GET'])
+def zip_jobs():
+    """该用户全部 zip 任务状态；所有打开该用户页面的浏览器拿到的都是同一份"""
+    username = normalize_username(request.args.get('username', 'default'))
+    if username is None:
+        return bad_request("用户名不合法")
+    with _zip_lock:
+        rows = [_zip_summary(j) for j in _zip_jobs.values() if j.get("user") == username]
+    rows.sort(key=lambda r: r.get("created") or 0)
+    return jsonify({"jobs": rows})
+
+
+@app.route('/api/zip/download', methods=['GET'])
+def zip_download():
+    """下载已完成的目录 zip；下载前重算指纹，过期即失效并拒绝"""
+    username = normalize_username(request.args.get('username', 'default'))
+    relpath = safe_relpath(request.args.get('path') or '')
+    if username is None or not relpath:
+        return bad_request("参数不合法")
+    token = download_token()
+    user_dir = get_user_files_dir(username)
+    with _zip_lock:
+        candidates = [j for j in _zip_jobs.values()
+                      if j.get("user") == username and j.get("path") == relpath
+                      and j.get("state") in ("done", "invalid")]
+        job = max(candidates, key=lambda j: j.get("created") or 0) if candidates else None
+    if not job:
+        return jsonify({"error": "没有可下载的 zip，请先打包"}), 404
+    zip_full = _zip_full_path(username, job.get("zip_name"))
+    target = relpath_to_disk(user_dir, relpath)
+    fp = dir_fingerprint(user_dir, relpath) if os.path.isdir(target) else None
+    if (job.get("state") != "done" or not zip_full or not os.path.isfile(zip_full)
+            or fp is None or fp != job.get("fingerprint")):
+        with _zip_lock:
+            if job.get("state") == "done":
+                job["state"] = "invalid"
+                job["error"] = "目录已更新"
+                save_zip_registry_locked()
+        _safe_unlink(zip_full)
+        log.warning("zip 下载被拒(已失效): user=%s path=%s token=%s from=%s",
+                    username, relpath, token, request.remote_addr)
+        return jsonify({"error": "目录已更新，请重新打包"}), 409
+    zip_size = os.path.getsize(zip_full)
+    log.info("整目录 zip 下载: user=%s path=%s size=%s token=%s from=%s",
+             username, relpath, human_size(zip_size), token, request.remote_addr)
+    return send_file(zip_full, as_attachment=True,
+                     download_name=relpath.rsplit('/', 1)[-1] + ".zip",
+                     mimetype="application/zip")
 
 
 try:
@@ -1362,6 +1942,7 @@ def admin_get_config():
         "app_dir": APP_DIR,
         "config_file": CONFIG_FILE,
         "config_exists": os.path.isfile(CONFIG_FILE),
+        "native_pick": os.name == "nt",
     })
 
 
@@ -1430,20 +2011,136 @@ def admin_fs():
     return jsonify({"path": path, "parent": parent, "entries": entries})
 
 
+_pick_dialog_lock = threading.Lock()
+
+
+def _native_folder_dialog():
+    """弹 Windows 原生「选择文件夹」框（IFileOpenDialog + FOS_PICKFOLDERS）。
+    必须在自己的 STA 线程里调用：文件对话框是单元线程 COM 对象，fetch 请求线程的
+    COM 初始化状态不可控。返回绝对路径；用户取消返回 None。仅 Windows 下可调。"""
+    import ctypes
+    from ctypes import wintypes
+
+    class GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", ctypes.c_uint32),
+            ("Data2", ctypes.c_uint16),
+            ("Data3", ctypes.c_uint16),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+    def guid(text):
+        a, b, c, d, e = text.split("-")
+        tail = bytes.fromhex(d + e)
+        return GUID(int(a, 16), int(b, 16), int(c, 16), (ctypes.c_ubyte * 8)(*tail))
+
+    def vcall(iface, index, restype, argtypes, *args):
+        vtable = ctypes.cast(iface, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+        return ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(vtable[index])(iface, *args)
+
+    ole32 = ctypes.WinDLL("ole32")
+    ole32.CoInitializeEx.restype = ctypes.c_long
+    ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    ole32.CoCreateInstance.restype = ctypes.c_long
+    ole32.CoCreateInstance.argtypes = [
+        ctypes.POINTER(GUID), ctypes.c_void_p, ctypes.c_ulong,
+        ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p),
+    ]
+    ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+    user32 = ctypes.WinDLL("user32")
+    user32.GetForegroundWindow.restype = wintypes.HWND
+
+    hr = ole32.CoInitializeEx(None, 0x2)  # COINIT_APARTMENTTHREADED
+    if hr not in (0, 1):
+        raise OSError(f"CoInitializeEx 失败: 0x{hr & 0xFFFFFFFF:08X}")
+    try:
+        dialog = ctypes.c_void_p()
+        hr = ole32.CoCreateInstance(
+            ctypes.byref(guid("DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7")), None, 1,
+            ctypes.byref(guid("d57c7288-d4ad-4768-be02-9d969532d960")), ctypes.byref(dialog),
+        )
+        if hr != 0:
+            raise OSError(f"CoCreateInstance 失败: 0x{hr & 0xFFFFFFFF:08X}")
+        try:
+            vcall(dialog, 9, ctypes.c_long, [ctypes.c_uint32], 0x20 | 0x40 | 0x800)
+            hr = vcall(dialog, 3, ctypes.c_long, [wintypes.HWND],
+                       wintypes.HWND(user32.GetForegroundWindow()))
+            if (hr & 0xFFFFFFFF) == 0x800704C7:  # ERROR_CANCELLED
+                return None
+            if hr != 0:
+                raise OSError(f"IFileDialog::Show 失败: 0x{hr & 0xFFFFFFFF:08X}")
+            item = ctypes.c_void_p()
+            hr = vcall(dialog, 20, ctypes.c_long,
+                       [ctypes.POINTER(ctypes.c_void_p)], ctypes.byref(item))
+            if hr != 0:
+                raise OSError(f"IFileDialog::GetResult 失败: 0x{hr & 0xFFFFFFFF:08X}")
+            try:
+                buf = ctypes.c_wchar_p()
+                hr = vcall(item, 5, ctypes.c_long,
+                           [ctypes.c_uint32, ctypes.POINTER(ctypes.c_wchar_p)],
+                           0x80058000, ctypes.byref(buf))  # SIGDN_FILESYSPATH
+                if hr != 0:
+                    raise OSError(f"IShellItem::GetDisplayName 失败: 0x{hr & 0xFFFFFFFF:08X}")
+                try:
+                    return buf.value
+                finally:
+                    ole32.CoTaskMemFree(buf)
+            finally:
+                vcall(item, 2, ctypes.c_ulong, [])
+        finally:
+            vcall(dialog, 2, ctypes.c_ulong, [])
+    finally:
+        ole32.CoUninitialize()
+
+
+@app.route('/api/admin/pick-dir', methods=['POST'])
+def admin_pick_dir():
+    """系统原生文件夹选择框；管理台仅本机可达，框就弹在用户自己的桌面上"""
+    if os.name != "nt":
+        return bad_request("原生目录选择仅在 Windows 下可用，请用下方目录列表选择")
+    if not _pick_dialog_lock.acquire(blocking=False):
+        return jsonify({"ok": False, "error": "已有一个选择框打开，请先完成它"}), 409
+    result = {}
+    done = threading.Event()
+
+    def _run():
+        try:
+            result["path"] = _native_folder_dialog()
+        except Exception:
+            log.exception("原生目录选择框打开失败")
+            result["error"] = "无法打开系统选择框，请用下方目录列表选择"
+        finally:
+            done.set()
+            _pick_dialog_lock.release()
+
+    try:
+        threading.Thread(target=_run, name="admin-pick-dir", daemon=True).start()
+    except Exception:
+        _pick_dialog_lock.release()
+        raise
+    done.wait()
+    if "error" in result:
+        return jsonify({"ok": False, "error": result["error"]}), 500
+    path = result.get("path")
+    log.info("管理台原生目录选择：%s", path or "（取消）")
+    return jsonify({"ok": True, "path": path})
+
+
 def _user_disk_usage(user_dir):
-    """顶层可见文件的数量与总字节；另返回未完成上传批次数（.uploads 下的子目录数）"""
+    """全部可见文件的数量与总字节（递归含子目录）；另返回未完成上传批次数"""
     count = size = 0
     try:
-        with os.scandir(user_dir) as it:
-            for entry in it:
-                if entry.name.startswith("."):
+        for root, dirnames, filenames in os.walk(user_dir):
+            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+            for name in filenames:
+                if name.startswith("."):
                     continue
                 try:
-                    if entry.is_file(follow_symlinks=False):
-                        count += 1
-                        size += entry.stat(follow_symlinks=False).st_size
+                    st = os.stat(os.path.join(root, name))
                 except OSError:
                     continue
+                count += 1
+                size += st.st_size
     except OSError:
         pass
     pending = 0
@@ -1497,10 +2194,19 @@ def admin_delete_user():
     except OSError:
         log.exception("删除用户目录失败: %s", target)
         return jsonify({"success": False, "error": "删除失败，详情见服务端日志"}), 500
+    # 用户的 zip 产物与登记表同行删除（产物在 files/.zips/<user>/，不在用户目录里）
+    shutil.rmtree(zip_user_dir(username), ignore_errors=True)
+    with _zip_lock:
+        stale = [jid for jid, j in _zip_jobs.items() if j.get("user") == username]
+        for jid in stale:
+            _zip_jobs.pop(jid, None)
+        if stale:
+            save_zip_registry_locked()
     if failed:
         log.warning("删除用户部分失败: user=%s 失败条目=%s", username, failed[:10])
         return jsonify({"success": False, "error": "有文件正在使用或权限不足", "failed": failed})
-    log.info("删除用户全部文件: user=%s files=%d size=%s", username, count, human_size(size))
+    log.info("删除用户全部文件: user=%s files=%d size=%s zip记录=%d",
+             username, count, human_size(size), len(stale))
     return jsonify({"success": True})
 
 

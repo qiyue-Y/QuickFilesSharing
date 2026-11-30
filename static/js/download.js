@@ -1,5 +1,6 @@
 /* download.js — ≤1GB 分片并行下载到内存后触发保存；>1GB 交给浏览器下载管理器
- * 分片方案整文件驻留内存，所以有 1GB 上限，勿改回整文件流式。 */
+ * 分片方案整文件驻留内存，所以有 1GB 上限，勿改回整文件流式。
+ * 批量下载逐个排队（≤1GB 等完成再下一个；>1GB 交给浏览器后间隔 1 秒）。 */
 
 import { api, CHUNK_SIZE, PARALLEL_STREAMS, NATIVE_DL_LIMIT } from './api.js';
 import { formatSize } from './format.js';
@@ -10,6 +11,11 @@ import { acquire, release, cancelActive } from './transfer.js';
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 let ctxRef = null;
+let batchDepth = 0;   // 批量期间不逐文件刷新列表，否则勾选和正在跑的行会被冲掉
+
+function basename(path) {
+    return path.split('/').pop();
+}
 
 function saveBlob(blob, filename) {
     const objUrl = URL.createObjectURL(blob);
@@ -22,49 +28,66 @@ function saveBlob(blob, filename) {
     URL.revokeObjectURL(objUrl);
 }
 
-function nativeDownload(username, filename, size) {
-    toast(`文件较大（${formatSize(size)}），已交给浏览器下载管理器，进度与续传看浏览器下载栏`, 'info', 8000);
+function triggerNative(username, path, size, quiet) {
+    if (!quiet) {
+        toast(`文件较大（${formatSize(size)}），已交给浏览器下载管理器，进度与续传看浏览器下载栏`, 'info', 8000);
+    }
     const a = document.createElement('a');
-    a.href = api.downloadUrl(username, filename);
-    a.download = filename;
+    a.href = api.downloadUrl(username, path);
+    a.download = basename(path);
     document.body.appendChild(a);
     a.click();
     a.remove();
 }
 
-export function startDownload(cell, filename) {
+function findCell(path) {
+    const listEl = document.getElementById('file-list');
+    return Array.from(listEl.querySelectorAll('.fcell'))
+        .find(c => c.dataset.path === path) || null;
+}
+
+/* 批量下载期间列表被别处刷新（如刚好有上传完成）时行会消失，进度条挂到离屏节点上继续跑 */
+function headlessCell() {
+    const el = document.createElement('div');
+    el.innerHTML = '<div class="fprog"><div class="fp-inner"><div class="fp-line"><span class="fp-dot"></span><div class="fp-track"><div class="fp-fill"></div><span class="fp-glint"></span></div><div class="fp-pct"><span class="fp-pct-num"></span></div></div><div class="fp-meta"></div></div></div>';
+    return el;
+}
+
+export function startDownload(cell, path) {
     const username = ctxRef.getUsername();
     if (!username) { toast('请先登录', 'error'); return; }
 
-    api.fileInfo(username, filename)
+    api.fileInfo(username, path)
         .then(info => {
             if (!info.success) throw new Error(info.error || '文件不存在');
             if (info.size > NATIVE_DL_LIMIT) {
-                nativeDownload(username, filename, info.size);
+                triggerNative(username, path, info.size, false);
                 return;
             }
-            downloadChunked(cell, username, filename, info.size);
+            downloadChunked(cell, username, path, info.size).catch(() => { /* 失败/取消已在进度条里提示 */ });
         })
         .catch(err => toast('下载失败：' + err.message, 'error'));
 }
 
-function downloadChunked(cell, username, filename, fileSize) {
+function downloadChunked(cell, username, path, fileSize) {
     const token = acquire('download', username);
     if (!token) {
-        toast('已有传输进行中，请等它完成或点"取消"', 'warn');
-        return;
+        const err = new Error('已有传输进行中，请等它完成或点"取消"');
+        err.busy = true;
+        return Promise.reject(err);
     }
 
     const totalChunks = Math.max(1, Math.ceil(fileSize / CHUNK_SIZE));
     const chunkData = new Array(totalChunks).fill(null);
-    cell.classList.add('transferring');
+    if (!cell) cell = headlessCell();
+    else cell.classList.add('transferring');
     const prog = bindRowProgress(cell, {
         totalSize: fileSize,
         totalChunks,
         dir: '下载',
         onCancel: cancelActive,
-        onDone: () => ctxRef.refreshFiles(),
-        onFailed: () => ctxRef.refreshFiles(),
+        onDone: () => { if (!batchDepth) ctxRef.refreshFiles(); },
+        onFailed: () => { if (!batchDepth) ctxRef.refreshFiles(); },
     });
     token.timer = prog.timer;
 
@@ -87,43 +110,86 @@ function downloadChunked(cell, username, filename, fileSize) {
         xhr.addEventListener('error', () => reject(new Error('网络错误')));
         xhr.addEventListener('abort', () => reject(new Error('已取消')));
         if (token.cancelled) { reject(new Error('已取消')); return; }
-        xhr.open('GET', api.chunkDownloadUrl(username, filename));
+        xhr.open('GET', api.chunkDownloadUrl(username, path));
         xhr.setRequestHeader('Range', `bytes=${start}-${end}`);
         xhr.send();
     });
 
-    (async () => {
-        const queue = Array.from({ length: totalChunks }, (_, i) => i);
-        const inFlight = new Set();
-        while (queue.length > 0 && !token.cancelled) {
-            const idx = queue.shift();
-            const p = downloadChunk(idx).catch(async err => {
-                if (token.cancelled) throw err;
-                await sleep(300);
-                if (token.cancelled) throw err;
-                return downloadChunk(idx);
+    return new Promise((resolve, reject) => {
+        (async () => {
+            const queue = Array.from({ length: totalChunks }, (_, i) => i);
+            const inFlight = new Set();
+            while (queue.length > 0 && !token.cancelled) {
+                const idx = queue.shift();
+                const p = downloadChunk(idx).catch(async err => {
+                    if (token.cancelled) throw err;
+                    await sleep(300);
+                    if (token.cancelled) throw err;
+                    return downloadChunk(idx);
+                });
+                inFlight.add(p);
+                // finally 派生的新 promise 没人 await，分片失败时会刷一屏 Uncaught (in promise)
+                p.finally(() => inFlight.delete(p)).catch(() => {});
+                if (inFlight.size >= PARALLEL_STREAMS) await Promise.race(inFlight);
+            }
+            await Promise.all(inFlight);
+        })()
+            .then(() => {
+                prog.settle('正在组装文件…');
+                const totalLength = chunkData.reduce((s, a) => s + a.length, 0);
+                const result = new Uint8Array(totalLength);
+                let offset = 0;
+                for (const arr of chunkData) { result.set(arr, offset); offset += arr.length; }
+                release(token);
+                saveBlob(new Blob([result], { type: 'application/octet-stream' }), basename(path));
+                prog.finish();
+                resolve();
+            })
+            .catch(err => {
+                release(token);
+                prog.fail(token.cancelled ? '下载已取消' : '下载失败：' + err.message, token.cancelled);
+                if (token.cancelled) err.cancelled = true;
+                reject(err);
             });
-            inFlight.add(p);
-            // finally 派生的新 promise 没人 await，分片失败时会刷一屏 Uncaught (in promise)
-            p.finally(() => inFlight.delete(p)).catch(() => {});
-            if (inFlight.size >= PARALLEL_STREAMS) await Promise.race(inFlight);
+    });
+}
+
+/** 批量下载（串行）：≤1GB 页内分片、等这个完成再下一个；>1GB 交浏览器后等 1 秒 */
+export async function batchDownload(paths, hooks = {}) {
+    const username = ctxRef.getUsername();
+    if (!username) { toast('请先登录', 'error'); return; }
+    let ok = 0;
+    let failed = 0;
+    let firstError = '';
+    batchDepth++;
+    try {
+        for (let i = 0; i < paths.length; i++) {
+            const path = paths[i];
+            if (hooks.onProgress) hooks.onProgress(i + 1, paths.length);
+            try {
+                const info = await api.fileInfo(username, path);
+                if (!info.success) throw new Error(info.error || '文件不存在');
+                if (info.size > NATIVE_DL_LIMIT) {
+                    triggerNative(username, path, info.size, true);
+                    await sleep(1000);   // 网页无法得知浏览器何时下完，只能按间隔排下一个
+                } else {
+                    await downloadChunked(findCell(path), username, path, info.size);
+                }
+                ok++;
+            } catch (err) {
+                if (err && err.cancelled) {
+                    toast('批量下载已取消', 'warn');
+                    return;
+                }
+                failed++;
+                if (!firstError) firstError = `${basename(path)}: ${err.message}`;
+            }
         }
-        await Promise.all(inFlight);
-    })()
-        .then(() => {
-            prog.settle('正在组装文件…');
-            const totalLength = chunkData.reduce((s, a) => s + a.length, 0);
-            const result = new Uint8Array(totalLength);
-            let offset = 0;
-            for (const arr of chunkData) { result.set(arr, offset); offset += arr.length; }
-            release(token);
-            saveBlob(new Blob([result], { type: 'application/octet-stream' }), filename);
-            prog.finish();
-        })
-        .catch(err => {
-            release(token);
-            prog.fail(token.cancelled ? '下载已取消' : '下载失败：' + err.message, token.cancelled);
-        });
+    } finally {
+        batchDepth--;
+    }
+    if (failed === 0) toast(`批量下载完成：${ok} 个文件`, 'success');
+    else toast(`批量下载结束：成功 ${ok} 个，失败 ${failed} 个（首个原因：${firstError}）`, 'warn', 7000);
 }
 
 export function init(ctx) {

@@ -90,10 +90,22 @@
                         <h2>文件库</h2>
                         <p class="zsub">沉在池底的东西，捞起就能带走 · 同一时刻只跑一个传输</p>
                     </div>
-                    <label class="qbtn primary" title="支持 30GB 以内的文件，可多选，或拖到页面任意位置">
-                        上传文件
-                        <input type="file" id="file-input" multiple>
-                    </label>
+                    <div class="upload-actions">
+                        <label class="qbtn" title="选择整个文件夹上传，保留目录结构（空文件夹不会上传）">
+                            上传文件夹
+                            <input type="file" id="dir-input" webkitdirectory multiple>
+                        </label>
+                        <label class="qbtn primary" title="支持 30GB 以内的文件，可多选，或拖到页面任意位置">
+                            上传文件
+                            <input type="file" id="file-input" multiple>
+                        </label>
+                    </div>
+                </div>
+                <div class="file-toolbar" id="file-toolbar" hidden>
+                    <label class="pick-all"><input type="checkbox" id="pick-all"><span>全选</span></label>
+                    <span class="pick-count" id="pick-count">未选择文件</span>
+                    <span class="pick-busy" id="pick-busy" hidden></span>
+                    <button type="button" class="qbtn sm" id="batch-dl" disabled>下载选中（串行）</button>
                 </div>
                 <div id="file-list"></div>
                 <details class="verify-help">
