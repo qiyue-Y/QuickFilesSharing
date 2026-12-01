@@ -12,7 +12,7 @@
 上传限制：最大30GB（支持分片并行上传，跑满带宽）
 下载：支持 Range 分片并行下载
 完整性：每个文件记录 SHA-256（上传完成后转后台线程计算），可对比校验
-日志：logs/app.log（滚动，20MB × 5），同时输出到控制台
+日志：<文件库>/.logs/app.log（滚动，20MB × 5；默认 <下载目录>/qfs/.logs），同时输出到控制台
 """
 
 from flask import Flask, g, render_template, request, jsonify, send_from_directory, send_file, Response
@@ -117,50 +117,50 @@ def _default_files_dir():
 
 DEFAULT_FILES_DIR = _default_files_dir()
 
-# 留言库、日志与配置永远跟程序走；上传文件目录默认在下载目录，可在管理台改（qfs-config.json 的 files_dir）
+# 留言库与配置跟程序走；日志放文件库目录的 .logs/（随 files_dir，默认 <下载目录>/qfs/.logs）；
+# 上传文件目录默认在下载目录，可在管理台改（qfs-config.json 的 files_dir）
 CLIPBOARD_DIR = os.path.join(APP_DIR, "clipboards")
 BOARD_DB = os.path.join(CLIPBOARD_DIR, "messages.db")   # 共享留言板；开着库时同目录会有 -wal/-shm
-LOG_DIR = os.path.join(APP_DIR, "logs")
-LOG_FILE = os.path.join(LOG_DIR, "app.log")
-for _d in (CLIPBOARD_DIR, LOG_DIR):
-    if not os.path.exists(_d):
-        os.makedirs(_d)
+if not os.path.exists(CLIPBOARD_DIR):
+    os.makedirs(CLIPBOARD_DIR)
 
 log = logging.getLogger("qfs")
+_LOG_FMT = logging.Formatter(
+    "[%(asctime)s] %(levelname)-7s [%(process)d] %(message)s", "%Y-%m-%d %H:%M:%S"
+)
 
 
-def setup_logging():
-    """配置日志：控制台 + 滚动文件（单文件 20MB，保留 5 份）"""
-    fmt = logging.Formatter(
-        "[%(asctime)s] %(levelname)-7s [%(process)d] %(message)s", "%Y-%m-%d %H:%M:%S"
-    )
-
+def setup_console_logging():
+    """先只装控制台：load_files_dir 的告警发生在日志路径确定之前，也得看得见"""
     stream_handler = logging.StreamHandler(sys.stdout)
-    stream_handler.setFormatter(fmt)
-
+    stream_handler.setFormatter(_LOG_FMT)
     root = logging.getLogger()
     root.setLevel(logging.INFO)
     for handler in list(root.handlers):
         root.removeHandler(handler)
     root.addHandler(stream_handler)
 
+
+setup_console_logging()
+
+
+def setup_file_logging():
+    """文件日志要等 FILES_DIR 定下来才有路径，所以拆成两步（单文件 20MB，保留 5 份）"""
     # gunicorn 多 worker 共享同一文件句柄会让轮转互相踩踏，交给 gunicorn 自己的 accesslog/errorlog
-    if "gunicorn" not in sys.modules:
-        file_handler = RotatingFileHandler(
-            LOG_FILE, maxBytes=20 * 1024 * 1024, backupCount=5, encoding="utf-8", delay=True
-        )
-        file_handler.setFormatter(fmt)
-        root.addHandler(file_handler)
-
+    if "gunicorn" in sys.modules:
+        return
+    os.makedirs(LOG_DIR, exist_ok=True)
+    file_handler = RotatingFileHandler(
+        LOG_FILE, maxBytes=20 * 1024 * 1024, backupCount=5, encoding="utf-8", delay=True
+    )
+    file_handler.setFormatter(_LOG_FMT)
+    logging.getLogger().addHandler(file_handler)
     log.info("日志初始化完成 -> %s", os.path.abspath(LOG_FILE))
-
-
-setup_logging()
 
 
 def _files_dir_reject_reason(path):
     """存储目录不能是盘符根、程序目录本身或程序目录的祖先：启动迁移会把这些位置下的
-    非隐藏一级目录当旧用户目录搬走，可能伤到源码、日志和留言库"""
+    非隐藏一级目录当旧用户目录搬走，可能伤到源码、留言库等程序数据"""
     p = os.path.normcase(os.path.abspath(path))
     _drive, tail = os.path.splitdrive(p)
     if tail in ("\\", "/", "") or p == os.path.normcase(os.sep):
@@ -223,6 +223,11 @@ def save_files_dir(path):
 
 
 FILES_DIR = load_files_dir()
+
+# 日志跟文件库走；点开头目录，文件列表 / 哈希对账 / 打包指纹都会跳过它
+LOG_DIR = os.path.join(FILES_DIR, ".logs")
+LOG_FILE = os.path.join(LOG_DIR, "app.log")
+setup_file_logging()
 
 
 def normalize_username(username):
@@ -2700,7 +2705,7 @@ if __name__ == '__main__':
             summary = migrate_shared_library()
         except Exception:
             log.exception("共享文件库迁移失败")
-            print("  [错误] 共享文件库迁移失败，详见 logs/app.log")
+            print(f"  [错误] 共享文件库迁移失败，详见日志: {LOG_FILE}")
             sys.exit(1)
         print(f"迁移结果: {summary}")
         sys.exit(0)
@@ -2742,7 +2747,7 @@ if __name__ == '__main__':
         migrate_shared_library()
     except Exception:
         log.exception("共享文件库迁移失败，终止启动")
-        print("  [错误] 共享文件库迁移失败，详见 logs/app.log；处理占用/权限后重新启动。")
+        print(f"  [错误] 共享文件库迁移失败，详见日志: {LOG_FILE}；处理占用/权限后重新启动。")
         sys.exit(1)
 
     log.info("服务启动: 局域网IP=%s 最大上传=30GB", lan_ips or ["未知"])
