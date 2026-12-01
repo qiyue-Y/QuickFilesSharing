@@ -1,7 +1,7 @@
 /* hud.js — 顶栏：访问地址复制、磁盘剩余、用户头像弹层（切换） */
 
 import { api, LOW_DISK_BYTES, shareOrigin } from './api.js';
-import { formatSize } from './format.js';
+import { formatSize, validUsername } from './format.js';
 import { toast, copyText, openModal, closeModal, closeOnBackdrop } from './ui.js';
 import qrcode from './vendor/qrcode.js';
 import { deviceName } from './board.js';
@@ -24,13 +24,13 @@ export function rememberedUser() {
     let record = null;
     try { record = JSON.parse(raw); } catch (e) { /* 旧格式是裸用户名 */ }
     if (record && typeof record === 'object' && typeof record.u === 'string') {
-        if (record.u && Number(record.exp) > Date.now()) return record.u;
+        if (record.u && Number(record.exp) > Date.now() && validUsername(record.u)) return record.u;
         forgetRecord();
         return null;
     }
 
     const legacy = raw.trim();
-    if (!/^[\w-]{1,32}$/.test(legacy)) { forgetRecord(); return null; }
+    if (!validUsername(legacy)) { forgetRecord(); return null; }
     rememberUser(legacy);
     return legacy;
 }
@@ -130,6 +130,11 @@ export function init(ctx) {
 
     function applySwitch() {
         const username = popInput.value.trim() || 'default';
+        if (!validUsername(username)) {
+            toast('用户名需为 1~20 个字母、数字、下划线、连字符或中文', 'error');
+            popInput.focus();
+            return;
+        }
         rememberUser(username);
         setOpen(false);
         ctx.setUsername(username);

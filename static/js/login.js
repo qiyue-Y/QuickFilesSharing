@@ -6,6 +6,8 @@
 import { rememberUser, rememberedUser } from './hud.js';
 import { locateFile } from './files.js';
 import { api } from './api.js';
+import { validUsername } from './format.js';
+import { toast } from './ui.js';
 import { deviceName } from './board.js';
 
 const stage = document.getElementById('login-gate');
@@ -74,11 +76,17 @@ export function init(ctx) {
     document.getElementById('login-form').addEventListener('submit', e => {
         e.preventDefault();
         if (busy) return;
-        enter(input.value.trim() || 'default');
+        const username = input.value.trim() || 'default';
+        if (!validUsername(username)) {
+            toast('用户名需为 1~20 个字母、数字、下划线、连字符或中文', 'error');
+            input.focus();
+            return;
+        }
+        enter(username);
     });
 
     const params = new URLSearchParams(location.search);
-    linkUser = (params.get('u') || '').trim().slice(0, 32);
+    linkUser = (params.get('u') || '').trim().slice(0, 20);
     linkFile = (params.get('f') || '').trim();
 
     const saved = rememberedUser();

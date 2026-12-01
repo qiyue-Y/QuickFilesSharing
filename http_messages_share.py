@@ -59,7 +59,7 @@ SHARED_MARKER = ".qfs-shared"       # 一次性迁移完成标记（扁平布局
 _hash_lock = threading.Lock()       # 保护索引的读改写
 
 # 输入校验：username/filename/file_id 直接拼进存储路径，必须挡住路径穿越
-_USERNAME_RE = re.compile(r"^[\w-]{1,32}$")   # \w 含中文等 Unicode 字母数字；上限 32 与前端 maxlength 同口径
+_USERNAME_RE = re.compile(r"^[\w-]{1,20}$")   # \w 含中文等 Unicode 字母数字；上限 20 与前端 maxlength 同口径
 _FILE_ID_RE = re.compile(r"^[A-Za-z0-9]{1,64}$")
 _DOWNLOAD_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")   # 下载审计用，非鉴权
 
@@ -158,8 +158,26 @@ def setup_logging():
 setup_logging()
 
 
+def _files_dir_reject_reason(path):
+    """存储目录不能是盘符根、程序目录本身或程序目录的祖先：启动迁移会把这些位置下的
+    非隐藏一级目录当旧用户目录搬走，可能伤到源码、日志和留言库"""
+    p = os.path.normcase(os.path.abspath(path))
+    _drive, tail = os.path.splitdrive(p)
+    if tail in ("\\", "/", "") or p == os.path.normcase(os.sep):
+        return "不能选磁盘根目录"
+    app = os.path.normcase(os.path.abspath(APP_DIR))
+    if p == app:
+        return "不能选程序所在目录，请选一个单独的文件夹"
+    try:
+        if os.path.commonpath([p, app]) == p:
+            return "不能选程序目录的上级目录"
+    except ValueError:
+        pass   # 不同盘符，互不包含
+    return None
+
+
 def load_files_dir():
-    """读 qfs-config.json 的 files_dir；不合法回退默认目录（配置只有这一项）"""
+    """读 qfs-config.json 的 files_dir；不合法或会伤到程序数据就回退默认目录（配置只有这一项）"""
     try:
         with open(CONFIG_FILE, encoding="utf-8") as f:
             configured = json.load(f).get("files_dir")
@@ -170,13 +188,17 @@ def load_files_dir():
         configured = None
     if isinstance(configured, str) and configured.strip() and os.path.isabs(configured.strip()):
         target = os.path.normpath(configured.strip())
-        try:
-            os.makedirs(target, exist_ok=True)
-            if os.access(target, os.W_OK):
-                return target
-            log.error("配置的存储目录不可写，回退默认目录: %s", target)
-        except OSError:
-            log.exception("配置的存储目录无法创建，回退默认目录: %s", target)
+        reason = _files_dir_reject_reason(target)
+        if reason:
+            log.error("配置的存储目录不安全（%s），回退默认目录: %s", reason, target)
+        else:
+            try:
+                os.makedirs(target, exist_ok=True)
+                if os.access(target, os.W_OK):
+                    return target
+                log.error("配置的存储目录不可写，回退默认目录: %s", target)
+            except OSError:
+                log.exception("配置的存储目录无法创建，回退默认目录: %s", target)
     elif configured is not None:
         log.warning("配置里的 files_dir 不合法（需绝对路径），回退默认目录: %r", configured)
     try:
@@ -204,7 +226,7 @@ FILES_DIR = load_files_dir()
 
 
 def normalize_username(username):
-    """用户名同时用作存储目录名，先校验再用；非法返回 None，空白回退 default"""
+    """校验用户名：字母 / 数字 / 下划线 / 连字符 / 中文，1~20 字符；非法返回 None，空白回退 default"""
     if not username or not str(username).strip():
         return "default"
     username = str(username).strip()
@@ -479,6 +501,20 @@ def upload_dir_path(file_id):
     return os.path.join(FILES_DIR, UPLOAD_TMP, file_id)
 
 
+_finalize_locks = {}
+_finalize_locks_guard = threading.Lock()
+
+
+def finalize_lock(relpath):
+    """同一目标路径的上传收尾串行化：判重、替换文件、写索引必须连成一段，
+    否则两个并发覆盖可能让索引的上传人/客户端修改时间配到另一个文件的内容上"""
+    with _finalize_locks_guard:
+        lock = _finalize_locks.get(relpath)
+        if lock is None:
+            lock = _finalize_locks[relpath] = threading.Lock()
+        return lock
+
+
 def get_upload_dir(file_id):
     """获取（必要时创建）上传临时目录"""
     upload_dir = upload_dir_path(file_id)
@@ -627,44 +663,45 @@ def finalize_upload(username, file_id, relpath, total_chunks, src_mtime=None):
         if data_size != file_size:
             raise ValueError(f"临时文件大小不符: 期望 {file_size}，实际 {data_size}")
 
-        root = library_dir()
-        target = relpath_to_disk(root, relpath)
-        os.makedirs(os.path.dirname(target), exist_ok=True)
-        if os.path.isdir(target):
-            raise ValueError("同名的目录已存在，无法写入同名文件")
+        with finalize_lock(relpath):
+            root = library_dir()
+            target = relpath_to_disk(root, relpath)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            if os.path.isdir(target):
+                raise ValueError("同名的目录已存在，无法写入同名文件")
 
-        existed = os.path.isfile(target)
-        if existed and src_mtime is not None:
-            record = read_hashes().get(relpath)
-            try:
-                same_size = os.path.getsize(target) == file_size
-            except OSError:
-                same_size = False
-            if (same_size and isinstance(record, dict)
-                    and record.get("src_mtime") == src_mtime):
-                cleanup_upload(file_id)
-                return relpath, True, False
+            existed = os.path.isfile(target)
+            if existed and src_mtime is not None:
+                record = read_hashes().get(relpath)
+                try:
+                    same_size = os.path.getsize(target) == file_size
+                except OSError:
+                    same_size = False
+                if (same_size and isinstance(record, dict)
+                        and record.get("src_mtime") == src_mtime):
+                    cleanup_upload(file_id)
+                    return relpath, True, False
 
-        # 覆盖同名文件：Windows 上目标正被哈希线程/下载读取时替换会失败，短重试等句柄松手
-        last_error = None
-        for _attempt in range(5):
-            try:
-                os.replace(data_path, target)
-                last_error = None
-                break
-            except FileNotFoundError:
-                last_error = None
-                break
-            except PermissionError as e:
-                last_error = e
-                time.sleep(0.2)
-            except OSError as e:
-                last_error = e
-                break
-        if last_error is not None:
-            raise ValueError("写入目标文件失败（可能正被下载或校验），请稍后重试")
+            # 覆盖同名文件：Windows 上目标正被哈希线程/下载读取时替换会失败，短重试等句柄松手
+            last_error = None
+            for _attempt in range(5):
+                try:
+                    os.replace(data_path, target)
+                    last_error = None
+                    break
+                except FileNotFoundError:
+                    last_error = None
+                    break
+                except PermissionError as e:
+                    last_error = e
+                    time.sleep(0.2)
+                except OSError as e:
+                    last_error = e
+                    break
+            if last_error is not None:
+                raise ValueError("写入目标文件失败（可能正被下载或校验），请稍后重试")
+            mark_uploaded(relpath, username, src_mtime)
 
-    mark_uploaded(relpath, username, src_mtime)
     cleanup_upload(file_id)
     return relpath, False, existed
 
@@ -1522,7 +1559,8 @@ def _request_end(resp):
         resp.headers["Cache-Control"] = "no-store"
     # 分片级请求量大（30GB ≈ 960 条），降为 DEBUG；关键事件（完成/取消/中断）仍为 INFO
     # 管理台的日志轮询与重启探活同样降噪，否则日志里全是它们自己
-    _quiet = ("/api/upload/chunk", "/api/download/chunk", "/api/admin/logs", "/api/ping", "/api/zip/jobs")
+    _quiet = ("/api/upload/chunk", "/api/download/chunk", "/api/admin/logs",
+              "/api/ping", "/api/zip/jobs", "/api/file/hash", "/api/board")
     log_fn = log.debug if request.path in _quiet else log.info
     log_fn(
         "%s %s %s -> %s %s %.2fs%s",
@@ -1654,7 +1692,7 @@ def file_hash():
     digest = get_known_hash(relpath)
     if digest is None:
         enqueue_hash(relpath)
-        log.info("校验码未就绪，转后台计算: user=%s file=%s size=%s", username, relpath, human_size(file_size))
+        log.debug("校验码未就绪，转后台计算: user=%s file=%s size=%s", username, relpath, human_size(file_size))
         return jsonify({"success": True, "path": relpath, "name": relpath.rsplit('/', 1)[-1],
                         "size": file_size, HASH_ALGO: None, "computing": True})
     return jsonify({"success": True, "path": relpath, "name": relpath.rsplit('/', 1)[-1],
@@ -2239,8 +2277,9 @@ def admin_set_config():
         return bad_request("必须是绝对路径")
     if not os.path.isdir(path):
         return bad_request("目录不存在")
-    if os.path.normcase(path) == os.path.normcase(os.path.abspath(APP_DIR)):
-        return bad_request("不能选程序所在目录，请选一个单独的文件夹")
+    reason = _files_dir_reject_reason(path)
+    if reason:
+        return bad_request(reason)
     probe = os.path.join(path, f".qfs-write-test-{os.getpid()}")
     try:
         with open(probe, "w", encoding="utf-8") as f:

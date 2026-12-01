@@ -10,7 +10,7 @@ import socket
 bind = "0.0.0.0:5000"
 
 # === 工作进程 ===
-# 必须单进程：后台哈希线程在 import 时启动，上传 meta 与 .hashes.json 靠进程内锁，
+# 必须单进程：后台哈希线程在 import 时启动，上传 meta 与 .index.json 靠进程内锁，
 # 多 worker 会变成"没人消费哈希队列 + 锁跨进程失效"；并发由 gevent greenlet 承担
 workers = 1
 worker_class = "gevent"

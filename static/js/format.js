@@ -1,4 +1,11 @@
-/* format.js — 数字/时间格式化、HTML 转义、文件图标（emoji 退役，改内联描边 SVG） */
+/* format.js — 数字/时间格式化、HTML 转义、文件图标（emoji 退役，改内联描边 SVG）、用户名规则 */
+
+/** 与后端 normalize_username 同口径：字母 / 数字 / 下划线 / 连字符 / 中文，1~20 字符 */
+const USERNAME_RE = /^[\p{L}\p{N}_-]{1,20}$/u;
+
+export function validUsername(name) {
+    return USERNAME_RE.test(name);
+}
 
 export function formatSize(bytes) {
     if (bytes < 1024) return bytes + ' B';

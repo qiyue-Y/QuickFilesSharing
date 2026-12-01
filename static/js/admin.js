@@ -1,4 +1,4 @@
-/* admin.js — 管理台（仅本机）：存储目录、用户清理、日志尾部
+/* admin.js — 管理台（仅本机）：存储目录、文件库概览、日志尾部
  * 独立页面，不进 main.js 的初始化链；所有文本走 textContent，不拼 innerHTML */
 
 const $ = id => document.getElementById(id);

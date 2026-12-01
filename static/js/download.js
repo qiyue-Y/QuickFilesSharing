@@ -61,6 +61,11 @@ export function startDownload(cell, path) {
     api.fileInfo(username, path)
         .then(info => {
             if (!info.success) throw new Error(info.error || '文件不存在');
+            if (info.size === 0) {
+                // 空文件没有分片，服务端 Range 校验会判 0--1 越界；内容为空，直接本地生成
+                saveBlob(new Blob([]), basename(path));
+                return;
+            }
             if (info.size > NATIVE_DL_LIMIT) {
                 triggerNative(username, path, info.size, false);
                 return;
@@ -176,7 +181,10 @@ export async function batchDownload(items, hooks = {}) {
                 } else {
                     const info = await api.fileInfo(username, item.path);
                     if (!info.success) throw new Error(info.error || '文件不存在');
-                    if (info.size > NATIVE_DL_LIMIT) {
+                    if (info.size === 0) {
+                        saveBlob(new Blob([]), basename(item.path));
+                        await sleep(1000);
+                    } else if (info.size > NATIVE_DL_LIMIT) {
                         triggerNative(username, item.path, info.size, true);
                         await sleep(1000);
                     } else {
