@@ -19,7 +19,7 @@ let deleting = false;
 let timer = null;
 
 /* 设备名：只按 UA 判一次存起来，之后换浏览器才算新设备 */
-function deviceName() {
+export function deviceName() {
     const saved = localStorage.getItem(DEVICE_KEY);
     if (saved) return saved;
     const ua = navigator.userAgent;

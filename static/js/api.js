@@ -45,6 +45,7 @@ async function postJSON(path, body) {
 }
 
 export const api = {
+    session: (username, mode, device) => postJSON('/api/session', { username, mode, device }),
     board: (username, afterId) => getJSON('/api/board', afterId == null ? { username } : { username, after: afterId }),
     sendBoard: (username, text, device) => postJSON('/api/board', { username, text, device }),
     deleteBoard: (username, id) => postJSON('/api/board/delete', { username, id }),

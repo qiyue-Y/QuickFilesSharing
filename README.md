@@ -5,7 +5,7 @@
 [![MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 ![no build step](https://img.shields.io/badge/build%20step-none-informational)
 
-> **LAN message board + big-file transfer, one Python file.** Start it on a Windows PC and every other machine or phone on the same network can push files and paste text from a browser — no client to install, no account, no build step, no cloud. Files are separated per user name, the board is shared by everyone. **Trusted-LAN only: it has no authentication, so don't expose it to the internet** (see [Security boundaries](#安全边界部署前请读这一段)).
+> **LAN message board + big-file transfer, one Python file.** Start it on a Windows PC and every other machine or phone on the same network can push files and paste text from a browser — no client to install, no account, no build step, no cloud. One shared file library and one shared board for everyone; the user name only records who uploaded a file. **Trusted-LAN only: it has no authentication, so don't expose it to the internet** (see [Security boundaries](#安全边界部署前请读这一段)).
 
 局域网留言板 + 大文件快传服务。Windows 电脑上启动，同一局域网的电脑 / 手机用浏览器打开即可互传文本与文件，无需账号密码，无需装客户端。
 
@@ -33,10 +33,10 @@ Linux 服务器：`gunicorn -c gunicorn.conf.py http_messages_share:app`
 
 - **留言板**：全员共用一块板，随手贴链接 / 命令 / 文本；页面只展示最近 5 条，更早的留在数据库里不显示，5 秒内自动收到别人的新留言。长留言折叠到 10 行、末尾省略号，点「展开」看全文；自己发的留言带「删除」按钮，别人发的删不掉
 - **大文件传输**：最大 30GB；上传 4 路分片并行，各片直接写到同一个临时文件的对应偏移（不再逐片合并复制），开始前自动检查服务器剩余空间（不够直接拒传，页面显示剩余量）；整个页面都是投放区，文件拖进来即可上传（弹窗开着时的投放除外）；**断点续传**——中断后重传同一个文件，服务端已收的合格分片自动跳过，只补缺的（续传窗口 = 24 小时清扫周期）；≤1GB 下载走页内并行分片（带进度和速度），>1GB 自动交给浏览器下载管理器接管（支持断点续传）
-- **目录上传与打包下载**：可整文件夹上传，保留目录结构（空文件夹不会被上传；把文件夹拖进页面同样有效）；文件库按目录树展示、可折叠。目录行可主动发起**服务端打包 zip**，打包进度直接显示在目录名称下方：所有打开该页面的浏览器看到同一份进度（打包中 2 秒刷新，空闲时 10 秒探测一次），完成后目录标记「ZIP 已完成」，点「下载 zip」由浏览器另存为到你选的文件夹。zip 保留 24 小时；目录内容一变即失效，重新打包即可
+- **目录上传与打包下载**：可整文件夹上传，保留目录结构（空文件夹不会被上传；把文件夹拖进页面同样有效）；文件库按目录树展示、可折叠，每个文件显示「大小 · 修改时间 · 上传人」。目录行可主动发起**服务端打包 zip**，打包进度直接显示在目录名称下方：所有打开该页面的浏览器看到同一份进度（打包中 2 秒刷新，空闲时 10 秒探测一次），完成后目录标记「ZIP 已完成」，点「下载 zip」由浏览器另存为到你选的文件夹。zip 保留 24 小时；目录内容一变即失效，重新打包即可
 - **批量选择下载**：文件行带复选框，表头可全选（跨目录、与折叠状态无关）；选中后串行逐个下载——≤1GB 走页内分片（等一个完成再下一个，行内可见进度），>1GB 交给浏览器下载管理器后间隔 1 秒发起下一个（浏览器何时下完网页无从得知，这是能做到的最接近"串行"的口径）
 - **完整性校验**：每个文件记录 SHA-256（上传完成后转后台线程计算，不占上传等待时间；手动放进目录的文件同样由后台补算，请求线程永不整读文件）。点校验码打开弹窗：可**把下载好的文件直接拖进弹窗**，页面用内置的纯 JS SHA-256 现场算给你看并比对（≤2GB，✅/❌ 直说）；更大的文件弹窗也备好 certutil / sha256sum 校验命令与 curl / aria2 命令行下载命令
-- **分享链路**：顶栏地址芯片显示并复制的就是局域网 IP（本机用 localhost 打开也会换成真实 IP，发给别人直接能用）；「二维码」按钮离线生成带用户名的访问二维码，手机扫码直达登录页并自动预填用户名——链接带 `?u=<用户名>` 同样预填，登录页用户名留空则以 `default` 进入。登录成功后用户名自动记住 **72 小时**（期间再打开页面直接进入；过期后回登录页），不再提供「记住我 / 清除记住的用户 / 退出」按钮；切换用户会重新计时。文件行的「链接」按钮复制该文件的直达地址（`?u=<用户名>&f=<相对路径>`，子目录里的文件带 `/`），对方打开后自动滚到这一行并闪三下高亮（文件不存在会提示，不会自动开始下载）
+- **分享链路**：顶栏地址芯片显示并复制的就是局域网 IP（本机用 localhost 打开也会换成真实 IP，发给别人直接能用）；「二维码」按钮离线生成纯访问地址的二维码（不带用户名）。登录页链接可带 `?u=<用户名>` 预填身份，留空则以 `default` 进入；用户名只决定「新上传的文件记在谁名下」，不再决定能看到哪些文件。登录成功后用户名自动记住 **72 小时**（期间再打开页面直接进入；过期后回登录页），不再提供「记住我 / 清除记住的用户 / 退出」按钮；切换用户会重新计时。文件行的「链接」按钮复制该文件的直达地址（`?f=<相对路径>`，子目录里的文件带 `/`），对方用任意用户名打开都会自动滚到这一行并闪三下高亮（文件不存在会提示，不会自动开始下载）
 - **传输可取消**：上传 / 下载均可中途取消（危险操作统一走页内确认框，不用浏览器原生弹窗），临时文件自动清理（启动时也会清扫超过 24 小时的残留上传，逐条记日志）
 
 ## 目录说明
@@ -45,8 +45,8 @@ Linux 服务器：`gunicorn -c gunicorn.conf.py http_messages_share:app`
 |---|---|
 | `assets/` | README 用的界面截图（不参与运行时） |
 | `clipboards/messages.db` | 留言板（SQLite，WAL；开着库时同目录会有 `-wal` / `-shm` 附属文件）。旧的 `clipboards/<用户名>.txt` 已不再被读取，改名 `.migrated` 留在原地（旧文本备份；其内容不在当前数据库里，仅此一份） |
-| `files/<用户名>/` | 上传的文件（可含子目录）；`.uploads/<file_id>/` 为上传临时目录（`data.bin` 按片偏移写入，`meta.json` 记录相对路径、大小与已收分片，24h 自动清扫）；`.hashes.json` 为校验码记录（键是相对路径） |
-| `files/.zips/` | 目录打包产物（`<用户名>/<job_id>.zip`）与登记表 `registry.json`；24 小时清扫，被下载占用的旧文件留给定时清扫重试 |
+| `files/` | 共享文件库（可含子目录，全员可见）；`.uploads/<file_id>/` 为上传临时目录（`data.bin` 按片偏移写入，`meta.json` 记录相对路径、大小、上传人与已收分片，24h 自动清扫）；`.index.json` 为文件索引（校验码 + 上传人，键是相对路径）；`.qfs-shared` 是旧「按用户名分目录」布局的一次性迁移标记 |
+| `files/.zips/` | 目录打包产物（`<job_id>.zip`）与登记表 `registry.json`；24 小时清扫，被下载占用的旧文件留给定时清扫重试 |
 | `logs/app.log` | 运行日志（20MB × 5 滚动） |
 | [`review-issues.md`](review-issues.md) | 问题清单：状态总表 + 已完结表 + 待实施正文（问题 / 解决方案 / 重要性 / 影响评估） |
 | [`review-p2.md`](review-p2.md) | 评审判定为"理论风险、不修"的报备清单 |
@@ -55,7 +55,7 @@ Linux 服务器：`gunicorn -c gunicorn.conf.py http_messages_share:app`
 
 ## 注意事项
 
-- 用户名仅限字母 / 数字 / 下划线 / 连字符 / 中文，**不含空格和点**；用户名即存储目录名
+- 用户名仅限字母 / 数字 / 下划线 / 连字符 / 中文，**不含空格和点**；用户名只记录「这个文件是谁传的」，不再作为存储目录；旧版本按用户名分的目录会在首次启动时自动并入共享文件库（重名文件自动加时间戳，不删任何用户文件）
 - 目录上传不保留空文件夹（浏览器不会把它们交给页面）；目录与文件名每段 ≤200 字符、总相对路径 ≤200 字符、层级 ≤32，避免撞上 Windows 260 路径上限
 - 端口固定 5000，启动时若发现已被占用（多半是旧实例没关）会拒绝启动并提示排查命令
 - 局域网 HTTP 下浏览器禁用剪贴板 API 等安全特性，页面已做 `execCommand` 兜底
@@ -70,7 +70,7 @@ Linux 服务器：`gunicorn -c gunicorn.conf.py http_messages_share:app`
 - **不要暴露到公网**：不要做端口转发 / 反向代理 / NAT 穿透 / 放 DMZ，也不要在公共 Wi-Fi、机房共享网段上裸跑。需要跨网传输请换用带端到端加密的工具（如 croc、magic-wormhole）。
 - **传输不加密**：局域网 HTTP 明文，链路抓包即可还原内容与文件名。
 - **留言板是全员的**：所有人可见，「删除」只能删自己发的那条；但用户名是自填的，这条限制只是界面上的约定，不是安全边界。
-- **文件落盘不加密**：`files/<用户名>/` 就是服务器上的普通目录（子目录同理），服务器上的任何账号都能直接读到；`.zips/` 里的打包产物也一样。想对页面隐藏某个文件，给它加个点前缀即可（`safe_filename` 拒绝点前缀名，列表与下载接口都取不到）。
+- **文件落盘不加密**：`files/` 就是服务器上的普通目录（子目录同理），服务器上的任何账号都能直接读到；`.zips/` 里的打包产物也一样。想对页面隐藏某个文件，给它加个点前缀即可（`safe_filename` 拒绝点前缀名，列表与下载接口都取不到）。
 - **下载会留审计日志**：每次下载（含整目录 zip）在 `logs/app.log` 记录访问 IP、用户名和浏览器会话 token（16 位随机串，只用于把同一台设备的多次下载串起来，不是登录凭据）；手工 curl 不带 token 时记 `-`。
 
 结论：**只在你自己信任的局域网里用**。加鉴权、加加密不在本项目的取舍范围内，这条边界不会通过加功能来改变。

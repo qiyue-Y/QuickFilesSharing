@@ -75,7 +75,6 @@
 .admin-table tr:last-child td { border-bottom: 0; }
 .admin-empty { text-align: center !important; color: var(--ink-faint) !important; padding: 20px 0 !important; }
 .admin-cell-num { font-variant-numeric: tabular-nums; }
-.admin-pending { color: var(--gold-glint); }
 
 /* ---------- 日志 ---------- */
 .admin-badge {

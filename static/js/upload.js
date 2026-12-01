@@ -17,11 +17,11 @@ let ctxRef = null;
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-/** file_id 由 相对路径|大小|lastModified 派生（FNV-1a 64bit，16 位 hex）：
- *  同一文件重复上传得到同一 id → 断点续传可复用已收分片；
- *  路径入参保证不同目录下同名同大小的文件不会串片。纯十六进制满足后端 _FILE_ID_RE */
-function deriveFileId(path, file) {
-    const s = `${path}|${file.size}|${file.lastModified}`;
+/** file_id 由 用户名|相对路径|大小|lastModified 派生（FNV-1a 64bit，16 位 hex）：
+ *  同一用户重复上传同一文件得到同一 id → 断点续传可复用已收分片；
+ *  用户名与路径入参保证不同用户/不同目录下同名同大小的文件不会串片。纯十六进制满足后端 _FILE_ID_RE */
+function deriveFileId(username, path, file) {
+    const s = `${username}|${path}|${file.size}|${file.lastModified}`;
     let h = 0xcbf29ce484222325n;
     const PRIME = 0x100000001b3n;
     const MASK = (1n << 64n) - 1n;
@@ -188,12 +188,12 @@ function uploadOne(file, path, batch) {
     }
 
     const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_SIZE));
-    const fileId = deriveFileId(path, file);
+    const fileId = deriveFileId(username, path, file);
     token.fileId = fileId;
 
-    const cell = makeRow({ path, label: path, size: file.size, mtime: 0, sha256: null, pickable: false });
+    const cell = makeRow({ path, label: path, size: file.size, mtime: 0, uploader: username, sha256: null, pickable: false });
     cell.classList.add('transferring', 'fresh-cell');
-    cell.querySelector('.fsub').textContent = `${formatSize(file.size)} · 上传中`;
+    cell.querySelector('.fsub').textContent = `${formatSize(file.size)} · 上传中 · ${username}`;
     listEl.insertBefore(cell, listEl.firstChild);
 
     const prefix = batch.total > 1 ? `第 ${batch.index}/${batch.total} 个` : '';

@@ -14,7 +14,7 @@
     <header class="admin-top">
         <div class="admin-brand">
             <h1>管理台</h1>
-            <p class="admin-sub">仅限本机访问 · 上传目录 / 用户清理 / 运行日志</p>
+            <p class="admin-sub">仅限本机访问 · 上传目录 / 文件库 / 运行日志</p>
         </div>
         <div class="admin-actions">
             <a class="qbtn sm" href="/">返回主站</a>
@@ -47,25 +47,26 @@
         <p class="admin-note" id="dir-note" hidden></p>
         <div class="admin-row">
             <button type="button" class="qbtn primary" id="pick-dir">更换目录</button>
-            <span class="admin-hint">更换后需重启服务才生效；现有文件不会自动搬运</span>
+            <span class="admin-hint">更换后需重启服务才生效；新目录里的现有文件不会自动搬，但一级子文件夹会在下次启动并入共享文件库</span>
         </div>
     </section>
 
     <section class="panel admin-card">
         <div class="panel-head">
             <div class="panel-titles">
-                <h2>用户</h2>
-                <p class="zsub">存储目录下的一级文件夹；删除会清空该用户全部文件，留言保留</p>
+                <h2>文件库</h2>
+                <p class="zsub">共享文件库总览；上传人来自文件索引，历史文件按原目录回填</p>
             </div>
-            <button type="button" class="qbtn sm" id="users-refresh">刷新</button>
+            <button type="button" class="qbtn sm" id="library-refresh">刷新</button>
         </div>
+        <p class="admin-note" id="library-stats">读取中…</p>
         <div class="admin-table-wrap">
             <table class="admin-table">
                 <thead>
-                    <tr><th>用户名</th><th>文件数</th><th>占用</th><th>未完成上传</th><th></th></tr>
+                    <tr><th>上传人</th><th>文件数</th><th>占用</th></tr>
                 </thead>
-                <tbody id="users-body">
-                    <tr><td colspan="5" class="admin-empty">加载中…</td></tr>
+                <tbody id="uploader-body">
+                    <tr><td colspan="3" class="admin-empty">加载中…</td></tr>
                 </tbody>
             </table>
         </div>

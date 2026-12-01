@@ -180,15 +180,17 @@ function folderIcon() {
     return svg;
 }
 
-/* ---------- 用户列表 ---------- */
+/* ---------- 文件库 ---------- */
 
-async function loadUsers() {
-    const tbody = $('users-body');
+async function loadLibrary() {
     try {
-        const data = await api('/api/admin/users');
-        renderUsers(data.users);
+        const data = await api('/api/admin/library');
+        $('library-stats').textContent =
+            `文件 ${data.files} 个 · 占用 ${humanSize(data.size)} · 未完成上传 ${data.pending_uploads} 批 · ${data.files_dir}`;
+        renderUploaders(data.uploaders);
     } catch (e) {
-        tbody.replaceChildren(emptyRow(e.message));
+        $('library-stats').textContent = '读取失败：' + e.message;
+        $('uploader-body').replaceChildren(emptyRow(e.message));
         toast(e.message, 'error');
     }
 }
@@ -196,82 +198,38 @@ async function loadUsers() {
 function emptyRow(text) {
     const tr = document.createElement('tr');
     const td = document.createElement('td');
-    td.colSpan = 5;
+    td.colSpan = 3;
     td.className = 'admin-empty';
     td.textContent = text;
     tr.appendChild(td);
     return tr;
 }
 
-function renderUsers(users) {
-    const tbody = $('users-body');
+function renderUploaders(rows) {
+    const tbody = $('uploader-body');
     tbody.replaceChildren();
-    if (!users.length) {
-        tbody.appendChild(emptyRow('还没有用户文件'));
+    if (!rows.length) {
+        tbody.appendChild(emptyRow('文件库还是空的'));
         return;
     }
-    for (const user of users) {
+    for (const row of rows) {
         const tr = document.createElement('tr');
         const name = document.createElement('td');
         name.className = 'name';
-        name.textContent = user.name;
+        name.textContent = row.name;
         tr.appendChild(name);
 
         const count = document.createElement('td');
         count.className = 'admin-cell-num';
-        count.textContent = String(user.file_count);
+        count.textContent = String(row.file_count);
         tr.appendChild(count);
 
         const size = document.createElement('td');
         size.className = 'admin-cell-num';
-        size.textContent = humanSize(user.size);
+        size.textContent = humanSize(row.size);
         tr.appendChild(size);
-
-        const pending = document.createElement('td');
-        if (user.pending_uploads) {
-            pending.className = 'admin-pending';
-            pending.textContent = `${user.pending_uploads} 批`;
-        } else {
-            pending.textContent = '—';
-        }
-        tr.appendChild(pending);
-
-        const actions = document.createElement('td');
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'qbtn sm danger';
-        btn.textContent = '删除';
-        btn.addEventListener('click', () => confirmDeleteUser(user));
-        actions.appendChild(btn);
-        tr.appendChild(actions);
         tbody.appendChild(tr);
     }
-}
-
-async function confirmDeleteUser(user) {
-    const ok = await ask({
-        title: '删除用户全部文件',
-        body: `用户「${user.name}」有 ${user.file_count} 个文件，共 ${humanSize(user.size)}。`
-            + '删除后不可恢复；该用户的留言会保留。',
-        expect: user.name,
-        okText: '永久删除',
-        danger: true,
-    });
-    if (!ok) return;
-    try {
-        const res = await api('/api/admin/users/delete', {
-            method: 'POST',
-            body: { username: user.name },
-        });
-        if (res.success) {
-            toast(`已删除用户「${user.name}」`, 'success');
-        } else {
-            toast(res.error || '部分文件删除失败', 'error');
-        }
-    } catch (e) {
-        toast(e.message, 'error');
-    }
-    loadUsers();
 }
 
 /* ---------- 日志 ---------- */
@@ -410,7 +368,7 @@ async function restartServer() {
 /* ---------- 事件装配 ---------- */
 
 $('restart-btn').addEventListener('click', restartServer);
-$('users-refresh').addEventListener('click', loadUsers);
+$('library-refresh').addEventListener('click', loadLibrary);
 $('copy-lan').addEventListener('click', () => copyAddr(lanAddr));
 $('copy-local').addEventListener('click', () => copyAddr($('local-addr').textContent));
 
@@ -518,5 +476,5 @@ $('log-view').addEventListener('scroll', () => {
 
 loadConfig();
 loadAddrs();
-loadUsers();
+loadLibrary();
 pollLogs();

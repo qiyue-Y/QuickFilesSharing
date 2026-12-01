@@ -89,7 +89,7 @@ function setHashBtn(btn, sha256) {
 }
 
 /** 生成一行文件；路径只进 data-* 与 textContent，不拼进 HTML */
-export function makeRow({ path, label, size, mtime, sha256, pickable = true }) {
+export function makeRow({ path, label, size, mtime, uploader, sha256, pickable = true }) {
     const cell = document.createElement('div');
     cell.className = 'fcell';
     cell.dataset.path = path;
@@ -118,8 +118,17 @@ export function makeRow({ path, label, size, mtime, sha256, pickable = true }) {
     const sub = cell.querySelector('.fsub');
     const pre = document.createElement('span');
     pre.className = 'fsub-pre';
-    pre.textContent = `${formatSize(size)} · ${formatDate(mtime)} · `;
+    pre.textContent = `${formatSize(size)} · ${formatDate(mtime)}`;
     sub.appendChild(pre);
+    const who = document.createElement('span');
+    who.className = 'fsub-who';
+    who.textContent = uploader || '—';
+    who.title = uploader ? `上传人：${uploader}` : '没有上传人记录（手工放入或历史遗留）';
+    sub.appendChild(who);
+    const sep = document.createElement('span');
+    sep.className = 'fsub-sep';
+    sep.textContent = '·';
+    sub.appendChild(sep);
     const hashBtn = document.createElement('button');
     hashBtn.type = 'button';
     hashBtn.className = 'fhash';
@@ -206,7 +215,7 @@ function renderInto(node, container) {
         container.appendChild(cell);
     }
     for (const f of [...node.files].sort(byName)) {
-        container.appendChild(makeRow({ path: f.path, size: f.size, mtime: f.mtime, sha256: f.sha256 }));
+        container.appendChild(makeRow({ path: f.path, size: f.size, mtime: f.mtime, uploader: f.uploader, sha256: f.sha256 }));
     }
 }
 
@@ -362,9 +371,8 @@ function hitRow(path) {
 }
 
 function copyFileLink(path) {
-    const username = ctxRef.getUsername();
     shareOrigin().then(origin => {
-        const url = `${origin}/?u=${encodeURIComponent(username)}&f=${encodeURIComponent(path)}`;
+        const url = `${origin}/?f=${encodeURIComponent(path)}`;
         if (copyText(url)) toast('链接已复制', 'success');
         else toast('复制失败，请从地址栏手动复制', 'error');
     }).catch(err => toast('复制失败：' + err.message, 'error'));

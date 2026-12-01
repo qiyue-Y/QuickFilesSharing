@@ -4,6 +4,7 @@ import { api, LOW_DISK_BYTES, shareOrigin } from './api.js';
 import { formatSize } from './format.js';
 import { toast, copyText, openModal, closeModal, closeOnBackdrop } from './ui.js';
 import qrcode from './vendor/qrcode.js';
+import { deviceName } from './board.js';
 
 const STORAGE_KEY = 'clipboard_last_user';
 const REMEMBER_MS = 72 * 60 * 60 * 1000;   // 记住用户名 72 小时
@@ -82,8 +83,8 @@ export function init(ctx) {
 
     document.getElementById('qr-btn').addEventListener('click', () => {
         shareOrigin().then(origin => {
-            const user = ctx.getUsername();
-            renderQr(origin + '/' + (user ? '?u=' + encodeURIComponent(user) : ''));
+            // 文件库全员共享，二维码只带访问地址；接收方用谁的名字进来都行
+            renderQr(origin + '/');
             openModal(qrModal);
         });
     });
@@ -132,6 +133,7 @@ export function init(ctx) {
         rememberUser(username);
         setOpen(false);
         ctx.setUsername(username);
+        api.session(username, 'switch', deviceName()).catch(() => { /* 日志失败不挡切换 */ });
     }
 
     document.getElementById('pop-ok').addEventListener('click', applySwitch);
