@@ -1,4 +1,4 @@
-/* files.js — 文件树渲染、多选批量下载、删除、目录打包入口
+/* files.js — 文件树渲染、多选批量下载/删除、目录打包状态
  * 目录结构由 /api/files 的扁平相对路径在前端拼树；zip 状态由 zip.js 统一维护。 */
 
 import { api, shareOrigin, clientToken } from './api.js';
@@ -15,6 +15,7 @@ const pickAll = document.getElementById('pick-all');
 const pickCount = document.getElementById('pick-count');
 const pickBusy = document.getElementById('pick-busy');
 const batchBtn = document.getElementById('batch-dl');
+const batchDel = document.getElementById('batch-del');
 
 function basename(path) {
     return path.split('/').pop();
@@ -100,35 +101,25 @@ export function makeRow({ path, label, size, mtime, uploader, sha256, pickable =
             ${pickable ? '<input type="checkbox" class="fpick" aria-label="选择文件">' : ''}
             <span class="ftype">${fileIcon(name)}</span>
             <div class="fmeta">
-                <div class="fname"></div>
+                <div class="fname"><span class="fname-txt"></span></div>
                 <div class="fsub"></div>
             </div>
             <div class="factions">
                 <button type="button" class="qbtn sm danger fp-cancel" hidden>取消</button>
-                <button type="button" class="qbtn sm dl">下载</button>
-                <button type="button" class="qbtn sm flink" title="复制这个文件的分享链接" aria-label="复制文件链接"><svg class="flink-ico" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M6.6 9.4l2.8-2.8"/><path d="M7.3 4.9l1-1a2.5 2.5 0 013.5 3.5l-1 1"/><path d="M8.7 11.1l-1 1a2.5 2.5 0 01-3.5-3.5l1-1"/></svg><span class="flink-txt">链接</span></button>
-                <button type="button" class="qbtn sm danger del">删除</button>
+                <button type="button" class="qbtn sm flink" title="复制这个文件的分享链接" aria-label="复制文件链接"><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M6.6 9.4l2.8-2.8"/><path d="M7.3 4.9l1-1a2.5 2.5 0 013.5 3.5l-1 1"/><path d="M8.7 11.1l-1 1a2.5 2.5 0 01-3.5-3.5l1-1"/></svg></button>
             </div>
         </div>` + PROG_SKELETON;
 
     const fname = cell.querySelector('.fname');
-    fname.textContent = name;
+    fname.querySelector('.fname-txt').textContent = name;
     fname.title = path;
+    appendWhoTags(fname, uploader ? [uploader] : []);
 
     const sub = cell.querySelector('.fsub');
     const pre = document.createElement('span');
     pre.className = 'fsub-pre';
     pre.textContent = `${formatSize(size)} · ${formatDate(mtime)}`;
     sub.appendChild(pre);
-    const who = document.createElement('span');
-    who.className = 'fsub-who';
-    who.textContent = uploader || '—';
-    who.title = uploader ? `上传人：${uploader}` : '没有上传人记录（手工放入或历史遗留）';
-    sub.appendChild(who);
-    const sep = document.createElement('span');
-    sep.className = 'fsub-sep';
-    sep.textContent = '·';
-    sub.appendChild(sep);
     const hashBtn = document.createElement('button');
     hashBtn.type = 'button';
     hashBtn.className = 'fhash';
@@ -137,7 +128,37 @@ export function makeRow({ path, label, size, mtime, uploader, sha256, pickable =
     return cell;
 }
 
-/** 目录行：名称下方就是 zip 状态区（打包进度 / 完成标记 / 下载入口） */
+/** 上传人标签：文件一个、目录可能多个（最多显示两个，其余折成 +N） */
+const WHO_TAGS_MAX = 2;
+
+function appendWhoTags(fname, uploaders) {
+    if (uploaders.length === 0) {
+        const tag = document.createElement('span');
+        tag.className = 'who-tag muted';
+        tag.textContent = '—';
+        tag.title = '没有上传人记录（手工放入或历史遗留）';
+        fname.appendChild(tag);
+        return;
+    }
+    const all = uploaders.join('、');
+    for (const name of uploaders.slice(0, WHO_TAGS_MAX)) {
+        const tag = document.createElement('span');
+        tag.className = 'who-tag';
+        tag.textContent = name;
+        tag.title = `上传人：${all}`;
+        fname.appendChild(tag);
+    }
+    const more = uploaders.length - WHO_TAGS_MAX;
+    if (more > 0) {
+        const tag = document.createElement('span');
+        tag.className = 'who-tag';
+        tag.textContent = `+${more}`;
+        tag.title = `上传人：${all}`;
+        fname.appendChild(tag);
+    }
+}
+
+/** 目录行：可勾选（含全部子文件）、点整行展开/收起；名称下方是 zip 状态区 */
 function makeDirCell(node) {
     const cell = document.createElement('div');
     cell.className = 'dcell';
@@ -145,23 +166,18 @@ function makeDirCell(node) {
     cell.dataset.files = String(node.count);
     cell.innerHTML = `
         <div class="frow drow">
-            <button type="button" class="dchev" aria-expanded="true" aria-label="收起目录">
-                <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5 10.5 8 6 12.5"/></svg>
-            </button>
+            <input type="checkbox" class="fpick" aria-label="选择目录下所有文件">
             <span class="ftype dfold" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M3.5 7h6l2 2.2h9V18a1.5 1.5 0 0 1-1.5 1.5H5A1.5 1.5 0 0 1 3.5 18z"/><path d="M3.5 9.2V6.6A1.6 1.6 0 0 1 5.1 5h3.6l2.2 2.2"/></svg></span>
             <div class="fmeta">
-                <div class="fname"></div>
+                <div class="fname"><span class="fname-txt"></span></div>
                 <div class="dzip" hidden></div>
                 <div class="fsub"><span class="fsub-pre"></span></div>
             </div>
-            <div class="factions">
-                <button type="button" class="qbtn sm dpack">打包</button>
-                <button type="button" class="qbtn sm danger ddel">删除</button>
-            </div>
         </div>`;
     const fname = cell.querySelector('.fname');
-    fname.textContent = node.name + '/';
+    fname.querySelector('.fname-txt').textContent = node.name + '/';
     fname.title = node.path + '/';
+    appendWhoTags(fname, node.uploaders || []);
     cell.querySelector('.fsub-pre').textContent = `${node.count} 个文件 · ${formatSize(node.bytes)}`;
     return cell;
 }
@@ -191,13 +207,17 @@ function buildTree(files) {
 function aggregate(node) {
     let count = node.files.length;
     let bytes = node.files.reduce((s, f) => s + (f.size || 0), 0);
+    const uploaders = new Set();
+    for (const f of node.files) if (f.uploader) uploaders.add(f.uploader);
     for (const child of node.dirs.values()) {
         const sub = aggregate(child);
         count += sub.count;
         bytes += sub.bytes;
+        for (const name of child.uploaders) uploaders.add(name);
     }
     node.count = count;
     node.bytes = bytes;
+    node.uploaders = [...uploaders].sort((a, b) => a.localeCompare(b, 'zh-Hans-CN'));
     return { count, bytes };
 }
 
@@ -219,58 +239,122 @@ function renderInto(node, container) {
     }
 }
 
-/* ---------- 勾选与批量下载 ---------- */
+/* ---------- 勾选与批量操作 ---------- */
 
 const selected = new Set();
 let batchRunning = false;
 
+function dirBox(dirCell) {
+    return dirCell.querySelector(':scope > .frow > .fpick');
+}
+
+function pickableFileCells() {
+    return Array.from(listEl.querySelectorAll('.fcell[data-pickable="1"]'));
+}
+
+/** 目录复选由子文件派生：全选打勾、部分选择半选 */
+function refreshDirChecks() {
+    for (const dir of listEl.querySelectorAll('.dcell')) {
+        const box = dirBox(dir);
+        if (!box) continue;
+        let total = 0;
+        let checked = 0;
+        dir.querySelectorAll('.fcell[data-pickable="1"] .fpick').forEach(b => {
+            total++;
+            if (b.checked) checked++;
+        });
+        box.checked = total > 0 && checked === total;
+        box.indeterminate = checked > 0 && checked < total;
+    }
+}
+
 function syncToolbar() {
-    const pickable = Array.from(listEl.querySelectorAll('.fcell'))
-        .filter(c => c.dataset.pickable === '1');
-    const total = pickable.length;
+    const total = pickableFileCells().length;
     const n = selected.size;
-    pickCount.textContent = n ? `已选 ${n} 项` : '未选择文件';
+    pickCount.textContent = n ? `已选 ${n} 个文件` : '未选择文件';
     pickAll.disabled = total === 0;
     pickAll.checked = n > 0 && n === total;
     pickAll.indeterminate = n > 0 && n < total;
     batchBtn.disabled = n === 0 || batchRunning;
+    batchDel.disabled = n === 0 || batchRunning;
 }
 
 pickAll.addEventListener('change', () => {
     selected.clear();
-    const boxes = listEl.querySelectorAll('.fpick');
-    if (pickAll.checked) {
-        listEl.querySelectorAll('.fcell[data-pickable="1"]').forEach(cell => {
-            selected.add(cell.dataset.path);
-            const box = cell.querySelector('.fpick');
-            if (box) box.checked = true;
-        });
-    } else {
-        boxes.forEach(box => { box.checked = false; });
+    const on = pickAll.checked;
+    for (const cell of pickableFileCells()) {
+        const box = cell.querySelector('.fpick');
+        if (box) box.checked = on;
+        if (on) selected.add(cell.dataset.path);
     }
+    refreshDirChecks();
     syncToolbar();
 });
 
 listEl.addEventListener('change', e => {
     const box = e.target.closest && e.target.closest('.fpick');
     if (!box) return;
-    const cell = box.closest('.fcell');
-    const path = cell && cell.dataset.path;
-    if (!path) return;
-    if (box.checked) selected.add(path);
-    else selected.delete(path);
+    const fileCell = box.closest('.fcell');
+    if (fileCell) {
+        const path = fileCell.dataset.path;
+        if (!path) return;
+        if (box.checked) selected.add(path);
+        else selected.delete(path);
+        refreshDirChecks();
+        syncToolbar();
+        return;
+    }
+    const dirCell = box.closest('.dcell');
+    if (!dirCell) return;
+    dirCell.querySelectorAll('.fcell[data-pickable="1"]').forEach(cell => {
+        const fbox = cell.querySelector('.fpick');
+        if (!fbox) return;
+        fbox.checked = box.checked;
+        if (box.checked) selected.add(cell.dataset.path);
+        else selected.delete(cell.dataset.path);
+    });
+    refreshDirChecks();
     syncToolbar();
 });
 
+/** 勾选结果 → 批量目标：整选中目录取最外层一个（走打包），其余按文件逐个处理 */
+function collectTargets() {
+    const dirs = [];
+    for (const dir of listEl.querySelectorAll('.dcell')) {
+        const box = dirBox(dir);
+        if (!box || !box.checked) continue;
+        let covered = false;
+        for (let anc = dir.parentElement; anc && anc !== listEl; anc = anc.parentElement) {
+            if (anc.classList && anc.classList.contains('dcell')) {
+                const ab = dirBox(anc);
+                if (ab && ab.checked) { covered = true; break; }
+            }
+        }
+        if (!covered) dirs.push(dir);
+    }
+    const prefixes = dirs.map(d => d.dataset.path + '/');
+    const files = pickableFileCells()
+        .filter(cell => cell.querySelector('.fpick').checked)
+        .filter(cell => !prefixes.some(pre => cell.dataset.path.startsWith(pre)));
+    return { dirs, files };
+}
+
 batchBtn.addEventListener('click', async () => {
     if (batchRunning || selected.size === 0) return;
-    const paths = Array.from(selected).sort();
+    const { dirs, files } = collectTargets();
+    const items = [
+        ...dirs.map(d => ({ type: 'dir', path: d.dataset.path })),
+        ...files.map(c => ({ type: 'file', path: c.dataset.path })),
+    ];
+    if (items.length === 0) return;
     batchRunning = true;
     pickBusy.hidden = false;
     syncToolbar();
     try {
-        await batchDownload(paths, {
-            onProgress: (i, total) => { pickBusy.textContent = `批量下载 ${i}/${total}…`; },
+        await batchDownload(items, {
+            onProgress: (i, total, item) => {
+                pickBusy.textContent = `批量下载 ${i}/${total}：${basename(item.path)}`;
+            },
         });
     } finally {
         batchRunning = false;
@@ -278,6 +362,52 @@ batchBtn.addEventListener('click', async () => {
         pickBusy.textContent = '';
         syncToolbar();
     }
+});
+
+batchDel.addEventListener('click', () => {
+    if (batchRunning || selected.size === 0) return;
+    const { dirs, files } = collectTargets();
+    const targets = [...dirs, ...files];
+    if (targets.length === 0) return;
+    const body = dirs.length
+        ? `将删除选中的 ${selected.size} 个文件，其中 ${dirs.length} 个目录会连同内部全部文件一起删除。删除后不可恢复。`
+        : `将删除选中的 ${selected.size} 个文件。删除后不可恢复。`;
+    confirmDialog({
+        title: '删除选中',
+        body,
+        okText: '删除',
+        onOk: async () => {
+            const username = ctxRef.getUsername();
+            let ok = 0;
+            let failed = 0;
+            let firstError = '';
+            batchRunning = true;
+            pickBusy.hidden = false;
+            syncToolbar();
+            try {
+                for (const cell of targets) {
+                    const path = cell.dataset.path;
+                    pickBusy.textContent = `删除 ${ok + failed + 1}/${targets.length}：${basename(path)}`;
+                    try {
+                        const data = await api.remove(username, path);
+                        if (!data.success) throw new Error(data.error || '未知错误');
+                        ok++;
+                    } catch (err) {
+                        failed++;
+                        if (!firstError) firstError = `${path}: ${err.message}`;
+                    }
+                }
+            } finally {
+                batchRunning = false;
+                pickBusy.hidden = true;
+                pickBusy.textContent = '';
+                syncToolbar();
+            }
+            if (failed === 0) toast(`已删除 ${ok} 项`, 'success');
+            else toast(`删除结束：成功 ${ok} 项，失败 ${failed} 项（首个原因：${firstError}）`, 'warn', 7000);
+            ctxRef.refreshFiles();
+        },
+    });
 });
 
 /** 后台算完的校验码回写到对应行（按 data-path 比对，不拼选择器） */
@@ -359,8 +489,6 @@ function hitRow(path) {
     while (parent && parent !== listEl) {
         if (parent.classList && parent.classList.contains('dcell')) {
             parent.classList.remove('collapsed');
-            const chev = parent.querySelector('.dchev');
-            if (chev) chev.setAttribute('aria-expanded', 'true');
         }
         parent = parent.parentElement;
     }
@@ -419,67 +547,22 @@ export function loadFiles() {
 }
 
 listEl.addEventListener('click', e => {
+    // 勾选框的点击交给 change 处理，不要连带切换目录展开
+    if (e.target.closest('.fpick')) return;
     // 先判文件行：文件可能挂在目录的 .dchildren 里，closest('.dcell') 也会命中祖先目录
     const cell = e.target.closest('.fcell');
     if (cell) {
         const path = cell.dataset.path;
         if (!path) return;
-        if (e.target.closest('.dl')) ctxRef.startDownload(cell, path);
-        else if (e.target.closest('.flink')) copyFileLink(path);
-        else if (e.target.closest('.del')) removeFile(cell, path);
+        if (e.target.closest('.flink')) copyFileLink(path);
         else if (e.target.closest('.fhash')) openHashModal(path, e.target.closest('.fhash'));
         return;
     }
+    // 目录行：点整行展开/收起
     const dirCell = e.target.closest('.dcell');
     if (!dirCell) return;
-    const path = dirCell.dataset.path;
-    if (e.target.closest('.dchev')) {
-        const collapsed = dirCell.classList.toggle('collapsed');
-        const chev = dirCell.querySelector('.dchev');
-        if (chev) chev.setAttribute('aria-expanded', String(!collapsed));
-    } else if (e.target.closest('.dpack')) {
-        zip.startBuild(path, e.target.closest('.dpack'));
-    } else if (e.target.closest('.zip-dl')) {
-        zip.downloadZip(path);
-    } else if (e.target.closest('.ddel')) {
-        removeDir(dirCell, path);
-    }
+    dirCell.classList.toggle('collapsed');
 });
-
-function removeFile(cell, path) {
-    confirmDialog({
-        title: '删除文件',
-        body: `确定要删除 "${path}" 吗？删除后不可恢复。`,
-        okText: '删除',
-        onOk: () => api.remove(ctxRef.getUsername(), path).then(data => {
-            if (!data.success) throw new Error(data.error || '未知错误');
-            cell.classList.add('gone');
-            setTimeout(loadFiles, 700);
-            toast('已删除: ' + path, 'success');
-        }).catch(err => {
-            toast('删除失败：' + err.message, 'error');
-            return false;
-        }),
-    });
-}
-
-function removeDir(cell, path) {
-    const count = Number(cell.dataset.files) || 0;
-    confirmDialog({
-        title: '删除目录',
-        body: `将递归删除「${path}」及其中的 ${count} 个文件，删除后不可恢复。`,
-        okText: '删除目录',
-        onOk: () => api.remove(ctxRef.getUsername(), path).then(data => {
-            if (!data.success) throw new Error(data.error || '未知错误');
-            cell.classList.add('gone');
-            setTimeout(loadFiles, 700);
-            toast(`已删除目录：${path}（${count} 个文件）`, 'success');
-        }).catch(err => {
-            toast('删除失败：' + err.message, 'error');
-            return false;
-        }),
-    });
-}
 
 /* ---------- 弹窗 ---------- */
 

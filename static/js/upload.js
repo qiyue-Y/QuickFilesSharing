@@ -4,7 +4,7 @@
 
 import { api, CHUNK_SIZE, PARALLEL_STREAMS, MAX_UPLOAD_SIZE } from './api.js';
 import { formatSize } from './format.js';
-import { toast } from './ui.js';
+import { toast, confirmDialog } from './ui.js';
 import { makeRow } from './files.js';
 import { bindRowProgress } from './progress.js';
 import { acquire, release, cancelActive } from './transfer.js';
@@ -136,11 +136,41 @@ async function uploadFiles(items) {
     const username = ctxRef.getUsername();
     if (!username) { toast('请先登录', 'error'); return; }
 
+    // 与服务端列表比对：同路径、同大小、同客户端修改时间 → 视为同一个文件，直接跳过不传
+    let pending = items;
+    let skipped = 0;
+    try {
+        const data = await api.files(username);
+        const known = new Map((data.files || []).map(f => [f.path, f]));
+        pending = items.filter(it => {
+            const cur = known.get(it.path);
+            const same = !!cur && cur.size === it.file.size && cur.src_mtime === it.file.lastModified;
+            if (same) skipped++;
+            return !same;
+        });
+    } catch (e) { /* 列表取不到就全部上传，服务端 merge 还会再判一次 */ }
+
+    if (pending.length === 0) {
+        toast(`与文件库一致的 ${skipped} 个文件已跳过`, 'info');
+        return;
+    }
+
+    const totalBytes = pending.reduce((s, it) => s + it.file.size, 0);
+    const LARGE_TOTAL = 10 * 1024 * 1024 * 1024;
+    if (totalBytes > LARGE_TOTAL) {
+        const go = await confirmDialog({
+            title: '上传总大小超过 10GB',
+            body: `本次共 ${pending.length} 个文件，合计 ${formatSize(totalBytes)}。上传会持续占用网络较长时间，确定继续吗？`,
+            okText: '继续上传',
+            cancelText: '取消',
+        });
+        if (!go) return;
+    }
+
     // 预检：分片边传边写进同一个临时文件，峰值 ≈ 本批总量（改名后临时文件就是成品），留 5% 余量
     try {
         const disk = await api.disk();
         if (disk.success) {
-            const totalBytes = items.reduce((s, it) => s + it.file.size, 0);
             const required = totalBytes * 1.05;
             if (disk.free < required) {
                 toast(`服务器剩余空间不足：本次约需 ${formatSize(required)}，当前可用 ${formatSize(disk.free)}`, 'error', 6000);
@@ -153,26 +183,37 @@ async function uploadFiles(items) {
     if (empty) empty.remove();
 
     let ok = 0;
+    let overwritten = 0;
+    let mergeSkipped = 0;
     let firstError = null;
-    for (let i = 0; i < items.length; i++) {
-        const { file, path } = items[i];
+    for (let i = 0; i < pending.length; i++) {
+        const { file, path } = pending[i];
         if (file.size > MAX_UPLOAD_SIZE) {
             firstError = firstError || `${path}: 文件过大，最大支持 30GB`;
             continue;
         }
         try {
-            await uploadOne(file, path, { index: i + 1, total: items.length });
-            ok++;
+            const result = await uploadOne(file, path, { index: i + 1, total: pending.length });
+            if (result && result.skipped) {
+                skipped++;
+                mergeSkipped++;
+            } else {
+                ok++;
+                if (result && result.overwritten) overwritten++;
+            }
         } catch (err) {
             if (err && err.busy) { firstError = '已有传输进行中，批量上传已停止'; break; }
             firstError = firstError || (err && err.message) || '未知错误';
             if (err && err.cancelled) { firstError = '上传已取消'; break; }
         }
     }
-    const failed = items.length - ok;
-    if (ok && !failed) toast(`批量上传完成：成功 ${ok} 个文件`, 'success');
-    else if (ok) toast(`成功 ${ok} 个，失败 ${failed} 个（首个原因：${firstError}）`, 'warn', 6000);
-    else if (firstError) toast(firstError, 'error', 6000);
+    const failed = pending.length - ok - mergeSkipped;
+    const notes = [];
+    if (ok) notes.push(`成功 ${ok} 个${overwritten ? `（覆盖同名 ${overwritten} 个）` : ''}`);
+    if (skipped) notes.push(`跳过 ${skipped} 个相同文件`);
+    if (failed > 0) notes.push(`失败 ${failed} 个`);
+    if (failed === 0) toast(`批量上传完成：${notes.join('，')}`, 'success');
+    else toast(`${notes.join('，')}（首个原因：${firstError}）`, 'warn', 6000);
     ctxRef.refreshFiles();
 }
 
@@ -293,13 +334,14 @@ function uploadOne(file, path, batch) {
                     file_id: fileId,
                     path,
                     total_chunks: totalChunks,
+                    src_mtime: file.lastModified,
                 });
             })
             .then(data => {
                 release(token);
                 if (!data.success) throw new Error(data.error || '合并失败');
                 prog.finish();
-                resolve(data.path);
+                resolve(data);
             })
             .catch(err => {
                 release(token);

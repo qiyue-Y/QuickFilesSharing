@@ -1,10 +1,9 @@
-/* zip.js — 目录打包：轮询 /api/zip/jobs、目录行状态区渲染、发起打包与下载。
+/* zip.js — 目录打包：轮询 /api/zip/jobs、目录行状态区渲染、按需打包后下载。
  * 状态以服务端登记表为准：所有打开该用户页面的浏览器轮询同一份，进度与完成标记全站一致。
  * 空闲时 10 秒问一次（别的浏览器发起打包也能看到），有任务在跑时 2 秒一次。 */
 
 import { api } from './api.js';
 import { formatSize, formatDate, escapeHtml } from './format.js';
-import { toast } from './ui.js';
 
 const ACTIVE_POLL_MS = 2000;
 const IDLE_POLL_MS = 10000;
@@ -53,12 +52,11 @@ function stripHtml(job) {
         return `
             <div class="zip-line">
                 <span class="zip-chip done">ZIP 已完成</span>
-                <span class="zip-note">${formatSize(job.zip_size || 0)} · ${formatDate(job.finished || 0)}</span>
-                <button type="button" class="qbtn sm zip-dl">下载 zip</button>
+                <span class="zip-note">${formatSize(job.zip_size || 0)} · ${formatDate(job.finished || 0)} · 下载时直接复用</span>
             </div>`;
     }
     if (job.state === 'invalid') {
-        return `<div class="zip-line"><span class="zip-chip stale">目录已更新</span><span class="zip-note">重新打包后才能下载</span></div>`;
+        return `<div class="zip-line"><span class="zip-chip stale">目录已更新</span><span class="zip-note">下载时会自动重新打包</span></div>`;
     }
     return `<div class="zip-line"><span class="zip-chip failed">打包失败</span><span class="zip-note">${escapeHtml(job.error || '请重试')}</span></div>`;
 }
@@ -67,26 +65,15 @@ function stripHtml(job) {
 export function renderStrip(cell) {
     const path = cell.dataset.path;
     const strip = cell.querySelector('.dzip');
-    const pack = cell.querySelector('.dpack');
     if (!strip) return;
     const job = jobs.get(path);
     if (!job) {
         strip.hidden = true;
         strip.innerHTML = '';
-        if (pack) {
-            pack.hidden = false;
-            pack.textContent = '打包';
-            pack.title = '服务端打包这个目录，完成后可直接下载 zip';
-        }
         return;
     }
     strip.hidden = false;
     strip.innerHTML = stripHtml(job);
-    if (pack) {
-        pack.hidden = job.state === 'queued' || job.state === 'building' || job.state === 'done';
-        if (job.state === 'invalid') pack.textContent = '重新打包';
-        else if (job.state === 'failed') pack.textContent = '重试';
-    }
 }
 
 export function paintAll() {
@@ -157,30 +144,42 @@ function stopPoll() {
 
 /* ---------- 操作 ---------- */
 
-export async function startBuild(path, button) {
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+/** 下载前先备好 zip：服务端已有同目录且指纹一致的产物会直接复用，目录变了就重新打包。
+ *  返回 done 状态的 job；失败/失效抛错。 */
+export async function ensureZip(path) {
     const username = ctxRef && ctxRef.getUsername();
-    if (!username) { toast('请先登录', 'error'); return; }
-    if (button) button.disabled = true;
-    try {
-        const data = await api.zipBuild(username, path);
-        if (!data.success) throw new Error(data.error || '打包请求失败');
-        if (data.job) {
-            jobs.set(path, data.job);
-            paintAll();
-        }
-        startPoll(true);
-        if (data.job && data.job.state === 'done') toast('这个目录的 zip 已就绪，可直接下载', 'info');
-    } catch (err) {
-        toast('打包失败：' + err.message, 'error', 6000);
-    } finally {
-        if (button) button.disabled = false;
+    if (!username) throw new Error('请先登录');
+    const data = await api.zipBuild(username, path);
+    if (!data.success) throw new Error(data.error || '打包请求失败');
+    let job = data.job || null;
+    if (job) {
+        jobs.set(path, job);
+        paintAll();
     }
+    startPoll(true);
+    while (!job || job.state !== 'done') {
+        if (job && (job.state === 'failed' || job.state === 'invalid')) {
+            throw new Error(job.error || '打包失败');
+        }
+        await sleep(1500);
+        const list = await api.zipJobs(username);
+        if (ctxRef.getUsername() !== username) throw new Error('已切换用户，操作已停止');
+        setJobs(list.jobs || []);
+        paintAll();
+        const latest = (list.jobs || [])
+            .filter(j => j.path === path)
+            .sort((a, b) => (b.created || 0) - (a.created || 0))[0];
+        if (latest) job = latest;
+    }
+    return job;
 }
 
-export function downloadZip(path) {
+/** 触发浏览器下载已完成的目录 zip（目录名由服务端路径决定） */
+export function downloadZipNow(path) {
     const username = ctxRef && ctxRef.getUsername();
-    if (!username) { toast('请先登录', 'error'); return; }
-    toast('zip 已交给浏览器下载，可在下载栏里另存为到指定文件夹', 'info', 6000);
+    if (!username) throw new Error('请先登录');
     const a = document.createElement('a');
     a.href = api.zipDownloadUrl(username, path);
     a.download = path.split('/').pop() + '.zip';

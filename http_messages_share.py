@@ -573,14 +573,31 @@ def exclusive_path(user_dir, filename):
         counter += 1
 
 
-def finalize_upload(username, file_id, relpath, total_chunks):
-    """校验片齐全后把 data.bin 改名成最终文件，返回最终相对路径（重名可能被改名）。
-    不齐/损坏抛 ValueError。目录层按需创建；meta 在锁内确认齐全，改名是一次 os.replace"""
+def mark_uploaded(relpath, username, src_mtime=None):
+    """覆盖写入后更新索引：上传人换成这次的操作人，记下客户端修改时间供下次判重，
+    旧校验码与旧指纹一并作废（文件内容变了），由后台重新计算"""
+    with _hash_lock:
+        records = read_hashes()
+        record = records.get(relpath)
+        if not isinstance(record, dict):
+            record = {}
+        record["uploader"] = username
+        if src_mtime is not None:
+            record["src_mtime"] = src_mtime
+        record.pop(HASH_ALGO, None)
+        record.pop("size", None)
+        record.pop("mtime", None)
+        records[relpath] = record
+        write_hashes(records)
+
+
+def finalize_upload(username, file_id, relpath, total_chunks, src_mtime=None):
+    """校验片齐全后把 data.bin 放到最终路径，返回 (相对路径, skipped, overwritten)。
+    同路径、同大小、客户端修改时间一致 → 视为同一个文件直接跳过（不动已有内容与上传人）；
+    否则覆盖同名文件（覆盖后上传人换成这次的操作人）。不齐/损坏抛 ValueError。"""
     upload_dir = upload_dir_path(file_id)
     if not os.path.isdir(upload_dir):
         raise ValueError("没有可合并的上传数据")
-    filename = relpath.rsplit("/", 1)[-1]
-    parent_rel = relpath.rsplit("/", 1)[0] if "/" in relpath else ""
 
     with upload_lock(file_id):
         meta = read_upload_meta(upload_dir)
@@ -610,30 +627,46 @@ def finalize_upload(username, file_id, relpath, total_chunks):
         if data_size != file_size:
             raise ValueError(f"临时文件大小不符: 期望 {file_size}，实际 {data_size}")
 
-        # 先 open('xb') 占名再 replace：并发同名时只覆盖自己刚占下的那个路径
         root = library_dir()
-        parent_dir = relpath_to_disk(root, parent_rel) if parent_rel else root
-        os.makedirs(parent_dir, exist_ok=True)
-        while True:
-            final_path = exclusive_path(parent_dir, filename)
-            try:
-                open(final_path, "xb").close()
-                break
-            except FileExistsError:
-                continue
-        try:
-            os.replace(data_path, final_path)
-        except Exception:
-            try:
-                os.remove(final_path)
-            except OSError:
-                pass
-            raise
-        final_relpath = relpath_from_disk(root, final_path)
+        target = relpath_to_disk(root, relpath)
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        if os.path.isdir(target):
+            raise ValueError("同名的目录已存在，无法写入同名文件")
 
-    set_uploader(final_relpath, username)
+        existed = os.path.isfile(target)
+        if existed and src_mtime is not None:
+            record = read_hashes().get(relpath)
+            try:
+                same_size = os.path.getsize(target) == file_size
+            except OSError:
+                same_size = False
+            if (same_size and isinstance(record, dict)
+                    and record.get("src_mtime") == src_mtime):
+                cleanup_upload(file_id)
+                return relpath, True, False
+
+        # 覆盖同名文件：Windows 上目标正被哈希线程/下载读取时替换会失败，短重试等句柄松手
+        last_error = None
+        for _attempt in range(5):
+            try:
+                os.replace(data_path, target)
+                last_error = None
+                break
+            except FileNotFoundError:
+                last_error = None
+                break
+            except PermissionError as e:
+                last_error = e
+                time.sleep(0.2)
+            except OSError as e:
+                last_error = e
+                break
+        if last_error is not None:
+            raise ValueError("写入目标文件失败（可能正被下载或校验），请稍后重试")
+
+    mark_uploaded(relpath, username, src_mtime)
     cleanup_upload(file_id)
-    return final_relpath
+    return relpath, False, existed
 
 
 def index_path():
@@ -1702,7 +1735,8 @@ def upload_chunk():
 
 @app.route('/api/upload/merge', methods=['POST'])
 def upload_merge():
-    """校验齐全后把临时文件改名成最终文件（不再逐片复制合并）"""
+    """校验齐全后把临时文件放到最终路径：同名同大小且客户端修改时间一致 → 跳过，
+    否则覆盖同名文件（不再追加时间戳改名）"""
     try:
         started = time.monotonic()
         data = request.json
@@ -1716,24 +1750,34 @@ def upload_merge():
         # 上限 4096：30GB/32MB 分片只有 960 片；无上限时 list(range(total_chunks)) 会被恶意大值撑爆内存
         if not isinstance(total_chunks, int) or not (1 <= total_chunks <= 4096):
             return bad_request("total_chunks 缺失或超出范围")
+        src_mtime = data.get('src_mtime')
+        if isinstance(src_mtime, (int, float)) and not isinstance(src_mtime, bool) and src_mtime >= 0:
+            src_mtime = float(src_mtime)
+        else:
+            src_mtime = None
 
         log.info("开始完成上传: user=%s file=%s file_id=%s", username, relpath, file_id)
         root = library_dir()
         try:
-            final_relpath = finalize_upload(username, file_id, relpath, total_chunks)
+            final_relpath, skipped, overwritten = finalize_upload(
+                username, file_id, relpath, total_chunks, src_mtime)
         except ValueError as e:
             cleanup_upload(file_id)
             log.warning("完成上传被拒(分片不齐): user=%s file=%s file_id=%s: %s",
                         username, relpath, file_id, e)
             return bad_request(str(e))
+        if skipped:
+            log.info("跳过相同文件: user=%s file=%s", username, final_relpath)
+            return jsonify({"success": True, "path": final_relpath, "skipped": True})
         final_size = os.path.getsize(relpath_to_disk(root, final_relpath))
         enqueue_hash(final_relpath)   # 哈希转后台算，不占这次上传的等待时间
         invalidate_zips(final_relpath)   # 目录内容变了，已有 zip 失效
         log.info(
-            "上传完成: uploader=%s file=%s size=%s 耗时=%.2fs (校验码转后台计算)",
-            username, final_relpath, human_size(final_size), time.monotonic() - started
+            "上传完成: uploader=%s file=%s size=%s 覆盖=%s 耗时=%.2fs (校验码转后台计算)",
+            username, final_relpath, human_size(final_size), overwritten, time.monotonic() - started
         )
         return jsonify({"success": True, "path": final_relpath, "filename": final_relpath.rsplit('/', 1)[-1],
+                        "overwritten": overwritten,
                         HASH_ALGO: None, "hash_pending": True})
     except Exception:
         log.exception("完成上传失败: %s", request.full_path.rstrip("?"))
@@ -1946,6 +1990,7 @@ def list_files():
                 "size": signature[0] if signature else 0,
                 "mtime": signature[1] if signature else 0,
                 "uploader": uploader,
+                "src_mtime": record.get("src_mtime") if isinstance(record, dict) else None,
                 HASH_ALGO: digest,
             })
     result.sort(key=lambda x: x["path"])

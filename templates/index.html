@@ -66,24 +66,6 @@
             </span>
         </header>
 
-        <section class="hero">
-            <div class="title-block">
-                <div class="title-wrap">
-                    <p class="eyebrow">Quick<span class="dot">&nbsp;&middot;&nbsp;</span>File<span class="dot">&nbsp;&middot;&nbsp;</span>Sharing</p>
-                    <h1 class="qtitle"><span class="tl">Q</span><span class="tl">F</span><span class="tl">S</span></h1>
-                    <div class="title-halo" aria-hidden="true"></div>
-                </div>
-                <p class="subtitle">文件快传</p>
-            </div>
-            <figure class="gallery">
-                <img src="/static/img/monet-lilies.jpg" alt="暮色中的粉色睡莲" width="2048" height="2048">
-                <figcaption>
-                    <span class="cap-latin">Water Lilies</span>
-                    <span class="cap-cn">after Claude Monet &middot; 吉维尼暮色</span>
-                </figcaption>
-            </figure>
-        </section>
-
         <div class="grid2" id="main-grid" hidden>
             <section class="panel reveal">
                 <div class="panel-head">
@@ -92,7 +74,7 @@
                         <p class="zsub">全站共用，捞起就能带走 · 同一时刻只跑一个传输</p>
                     </div>
                     <div class="upload-actions">
-                        <label class="qbtn" title="选择整个文件夹上传，保留目录结构（空文件夹不会上传）">
+                        <label class="qbtn primary" title="选择整个文件夹上传，保留目录结构（空文件夹不会上传）">
                             上传文件夹
                             <input type="file" id="dir-input" webkitdirectory multiple>
                         </label>
@@ -106,7 +88,8 @@
                     <label class="pick-all"><input type="checkbox" id="pick-all"><span>全选</span></label>
                     <span class="pick-count" id="pick-count">未选择文件</span>
                     <span class="pick-busy" id="pick-busy" hidden></span>
-                    <button type="button" class="qbtn sm" id="batch-dl" disabled>下载选中（串行）</button>
+                    <button type="button" class="qbtn sm danger" id="batch-del" disabled>删除选中</button>
+                    <button type="button" class="qbtn sm" id="batch-dl" disabled>下载选中</button>
                 </div>
                 <div id="file-list"></div>
                 <details class="verify-help">
@@ -123,21 +106,31 @@
                 </details>
             </section>
 
-            <section class="panel reveal" id="clip-panel">
-                <div class="panel-head">
-                    <div class="panel-titles">
-                        <h2>留言板</h2>
-                        <p class="zsub">全员共用一块板，只展示最近 5 条</p>
+            <div class="side-col">
+                <figure class="gallery">
+                    <img src="/static/img/monet-lilies.jpg" alt="暮色中的粉色睡莲" width="2048" height="2048">
+                    <figcaption>
+                        <span class="cap-latin">Water Lilies</span>
+                        <span class="cap-cn">after Claude Monet &middot; 吉维尼暮色</span>
+                    </figcaption>
+                </figure>
+
+                <section class="panel reveal" id="clip-panel">
+                    <div class="panel-head">
+                        <div class="panel-titles">
+                            <h2>留言板</h2>
+                            <p class="zsub">全员共用一块板，只展示最近 5 条</p>
+                        </div>
+                        <button type="button" class="qbtn sm" id="clip-refresh">刷新</button>
                     </div>
-                    <button type="button" class="qbtn sm" id="clip-refresh">刷新</button>
-                </div>
-                <div id="clip-list"><p class="clip-list-empty">还没有留言</p></div>
-                <div class="sendrow">
-                    <input id="clip-input" type="text" maxlength="2000"
-                           placeholder="写点什么，轻轻放进池子里…" autocomplete="off">
-                    <button type="button" class="qbtn primary" id="clip-send">发送</button>
-                </div>
-            </section>
+                    <div id="clip-list"><p class="clip-list-empty">还没有留言</p></div>
+                    <div class="sendrow">
+                        <input id="clip-input" type="text" maxlength="2000"
+                               placeholder="写点什么，轻轻放进池子里…" autocomplete="off">
+                        <button type="button" class="qbtn primary" id="clip-send">发送</button>
+                    </div>
+                </section>
+            </div>
         </div>
 
         <footer class="footer">仅限可信局域网使用 &middot; 无鉴权，用户名只用于记录上传人</footer>
@@ -167,8 +160,9 @@
 
                 <div class="login-card" id="login-card">
                     <p class="eyebrow">Quick<span class="dot">&nbsp;&middot;&nbsp;</span>File<span class="dot">&nbsp;&middot;&nbsp;</span>Sharing</p>
-                    <h1 class="qtitle" aria-label="QFS">
+                    <h1 class="qtitle" aria-label="QFS 文件共享">
                         <span class="tl">Q</span><span class="tl">F</span><span class="tl">S</span>
+                        <span class="qtitle-cn">文件共享</span>
                     </h1>
                     <p class="welcome">以用户名进入你的共享池</p>
 

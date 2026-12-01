@@ -7,6 +7,7 @@ import { formatSize } from './format.js';
 import { toast } from './ui.js';
 import { bindRowProgress } from './progress.js';
 import { acquire, release, cancelActive } from './transfer.js';
+import { ensureZip, downloadZipNow } from './zip.js';
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
@@ -154,8 +155,9 @@ function downloadChunked(cell, username, path, fileSize) {
     });
 }
 
-/** 批量下载（串行）：≤1GB 页内分片、等这个完成再下一个；>1GB 交浏览器后等 1 秒 */
-export async function batchDownload(paths, hooks = {}) {
+/** 批量下载（串行）：文件 ≤1GB 页内分片、等这个完成再下一个；>1GB 交浏览器后等 1 秒。
+ *  目录项先确保 zip（已有有效产物直接复用，目录变了自动重打包），再交给浏览器下载。 */
+export async function batchDownload(items, hooks = {}) {
     const username = ctxRef.getUsername();
     if (!username) { toast('请先登录', 'error'); return; }
     let ok = 0;
@@ -163,17 +165,23 @@ export async function batchDownload(paths, hooks = {}) {
     let firstError = '';
     batchDepth++;
     try {
-        for (let i = 0; i < paths.length; i++) {
-            const path = paths[i];
-            if (hooks.onProgress) hooks.onProgress(i + 1, paths.length);
+        for (let i = 0; i < items.length; i++) {
+            const item = items[i];
+            if (hooks.onProgress) hooks.onProgress(i + 1, items.length, item);
             try {
-                const info = await api.fileInfo(username, path);
-                if (!info.success) throw new Error(info.error || '文件不存在');
-                if (info.size > NATIVE_DL_LIMIT) {
-                    triggerNative(username, path, info.size, true);
+                if (item.type === 'dir') {
+                    await ensureZip(item.path);
+                    downloadZipNow(item.path);
                     await sleep(1000);   // 网页无法得知浏览器何时下完，只能按间隔排下一个
                 } else {
-                    await downloadChunked(findCell(path), username, path, info.size);
+                    const info = await api.fileInfo(username, item.path);
+                    if (!info.success) throw new Error(info.error || '文件不存在');
+                    if (info.size > NATIVE_DL_LIMIT) {
+                        triggerNative(username, item.path, info.size, true);
+                        await sleep(1000);
+                    } else {
+                        await downloadChunked(findCell(item.path), username, item.path, info.size);
+                    }
                 }
                 ok++;
             } catch (err) {
@@ -182,14 +190,14 @@ export async function batchDownload(paths, hooks = {}) {
                     return;
                 }
                 failed++;
-                if (!firstError) firstError = `${basename(path)}: ${err.message}`;
+                if (!firstError) firstError = `${basename(item.path)}: ${err.message}`;
             }
         }
     } finally {
         batchDepth--;
     }
-    if (failed === 0) toast(`批量下载完成：${ok} 个文件`, 'success');
-    else toast(`批量下载结束：成功 ${ok} 个，失败 ${failed} 个（首个原因：${firstError}）`, 'warn', 7000);
+    if (failed === 0) toast(`批量下载完成：${ok} 项`, 'success');
+    else toast(`批量下载结束：成功 ${ok} 项，失败 ${failed} 项（首个原因：${firstError}）`, 'warn', 7000);
 }
 
 export function init(ctx) {
