@@ -17,7 +17,6 @@ const listeners = {
     diskRefresh: [],
     filesRefresh: [],
     boardLoad: [],
-    login: [],
 };
 
 const mainGrid = document.getElementById('main-grid');
@@ -45,17 +44,10 @@ const ctx = {
     refreshFiles() { listeners.filesRefresh.forEach(cb => cb()); },
     startDownload(cell, filename) { download.startDownload(cell, filename); },
 
-    /* 退出登录：清空身份后把登录台重新叫出来（登录页自己负责显隐） */
-    logout() {
-        ctx.setUsername(null);
-        listeners.login.forEach(cb => cb());
-    },
-
     onUserChange: reg('userChange'),
     onDiskRefresh: reg('diskRefresh'),
     onFilesRefresh: reg('filesRefresh'),
     onBoardLoad: reg('boardLoad'),
-    onLogin: reg('login'),
     onActiveChange: transfer.onActiveChange,
 };
 
