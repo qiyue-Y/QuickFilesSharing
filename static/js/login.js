@@ -37,6 +37,18 @@ function hideStage() {
     document.body.classList.remove('login-pending');
 }
 
+/* 退出登录后重新露出登录台；转场与首次进入共用 body[data-stage] 那组 opacity */
+export function showLogin() {
+    busy = false;
+    clearTimers();
+    stage.hidden = false;
+    stage.classList.remove('rm-out');
+    document.body.dataset.stage = 'login';
+    document.body.classList.add('login-pending');
+    input.value = '';
+    setTimeout(() => { if (!stage.hidden) input.focus(); }, 60);
+}
+
 function enter(username, mode = 'enter') {
     busy = true;
     rememberUser(username);
@@ -57,6 +69,7 @@ function enter(username, mode = 'enter') {
 
 export function init(ctx) {
     ctxRef = ctx;
+    ctx.onLogin(showLogin);
 
     document.getElementById('login-form').addEventListener('submit', e => {
         e.preventDefault();

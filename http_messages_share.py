@@ -1527,7 +1527,7 @@ def session_event():
     username = normalize_username(data.get('username', 'default'))
     if username is None:
         return bad_request("用户名不合法")
-    mode = data.get('mode') if data.get('mode') in ('enter', 'auto', 'switch') else 'enter'
+    mode = data.get('mode') if data.get('mode') in ('enter', 'auto', 'switch', 'logout') else 'enter'
     device = normalize_device(data.get('device'))
     log.info("用户会话: user=%s mode=%s device=%s from=%s",
              username, mode, device, request.remote_addr)

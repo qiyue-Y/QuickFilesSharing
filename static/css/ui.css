@@ -116,6 +116,7 @@ html::-webkit-scrollbar { display: none; }
 .pop-input::placeholder { color: var(--ink-faint); }
 .pop-input:focus { border-color: var(--gold-glint); box-shadow: 0 0 0 3px rgba(var(--rgb-gold), .16); }
 .pop-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+.qbtn.pop-logout { width: 100%; margin-top: 8px; }
 
 .qbtn.pop-ok { background: var(--qfs-primary); color: var(--qfs-primary-foreground); border-color: transparent; }
 .qbtn.pop-ok:hover { background: var(--gold-glint); }

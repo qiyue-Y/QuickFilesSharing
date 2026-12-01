@@ -139,6 +139,15 @@ export function init(ctx) {
     document.getElementById('pop-ok').addEventListener('click', applySwitch);
     popInput.addEventListener('keydown', e => { if (e.key === 'Enter') applySwitch(); });
 
+    /* 临时入口：清掉记住的用户并回到登录页，方便换身份或确认登录流程 */
+    document.getElementById('pop-logout').addEventListener('click', () => {
+        const username = ctx.getUsername();
+        setOpen(false);
+        if (username) api.session(username, 'logout', deviceName()).catch(() => { /* 日志失败不挡退出 */ });
+        forgetRecord();
+        ctx.logout();
+    });
+
     ctx.onUserChange(username => {
         if (!username) {
             wrap.hidden = true;
