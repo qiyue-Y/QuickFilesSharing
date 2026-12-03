@@ -13,7 +13,7 @@
 
 局域网留言板 + 大文件快传服务。Windows 电脑上启动，同一局域网的电脑 / 手机用浏览器打开即可互传文本与文件，无需账号密码，无需装客户端。
 
-当前版本：**1.5**（版本号同时记在 git tag 与 `pyproject.toml`，规矩见 [`AGENTS.md`](AGENTS.md)「版本与发布」；许可证 MIT，见 [`LICENSE`](LICENSE)）
+当前版本：**1.6**（版本号同时记在 git tag 与 `pyproject.toml`，规矩见 [`AGENTS.md`](AGENTS.md)「版本与发布」；许可证 MIT，见 [`LICENSE`](LICENSE)）
 
 ![登录页：睡莲池背景 + 拱框展品 + 宣纸登录卡](assets/login.jpg)
 
