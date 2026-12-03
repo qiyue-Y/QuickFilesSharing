@@ -49,7 +49,7 @@
   to   { opacity: 1; transform: none; }
 }
 
-/* ---------- 画廊（右列顶部，与留言板同列水平居中） ---------- */
+/* ---------- 画廊（左列顶部，与留言板同列水平居中） ---------- */
 .gallery { margin: 0; align-self: center; animation: softIn 1s .35s backwards; }
 .gallery img {
   display: block;

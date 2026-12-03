@@ -119,6 +119,9 @@ def _default_files_dir():
 
 DEFAULT_FILES_DIR = _default_files_dir()
 
+# 旧布局迁移来源（内容散放在上级目录里 → 挪进其下 qfs/），给启动日志用
+_storage_migrated_from = None
+
 # 留言库与配置跟程序走；日志放文件库目录的 .logs/（随 files_dir，默认 <下载目录>/qfs/.logs）；
 # 上传文件目录默认在下载目录，可在管理台改（qfs-config.json 的 files_dir）
 CLIPBOARD_DIR = os.path.join(APP_DIR, "clipboards")
@@ -178,8 +181,37 @@ def _files_dir_reject_reason(path):
     return None
 
 
+def _storage_root_for(parent):
+    """所选目录只当"上级目录"：实际存储固定在其下 qfs/；选中的本身就是 qfs 目录时直接用，避免 qfs/qfs"""
+    parent = os.path.normpath(parent)
+    return parent if os.path.basename(parent).lower() == "qfs" else os.path.join(parent, "qfs")
+
+
+def _migrate_scattered_into_qfs(parent, root):
+    """旧布局兼容：上级目录里散放着文件库内容（有 .qfs-shared / .index.json 标记）时，
+    启动时一次性全部挪进其下 qfs/。同卷 os.replace 改名，不复制不删；
+    标记文件最后搬——中途失败下次启动还能认出旧布局接着搬。"""
+    entries = os.listdir(parent)
+    if SHARED_MARKER not in entries and INDEX_FILE not in entries:
+        return False   # 不是旧布局（或已经搬完），不动
+    marker_rank = lambda name: 2 if name == SHARED_MARKER else 1 if name == INDEX_FILE else 0
+    qfs_name = os.path.basename(root)
+    for name in sorted(entries, key=marker_rank):
+        if name == qfs_name:
+            continue
+        src = os.path.join(parent, name)
+        dst = os.path.join(root, name)
+        if os.path.exists(dst):
+            raise RuntimeError(f"qfs 子目录里已有同名项: {dst}")
+        os.replace(src, dst)
+        log.info("旧布局迁移: %s -> %s", src, dst)
+    return True
+
+
 def load_files_dir():
-    """读 qfs-config.json 的 files_dir；不合法或会伤到程序数据就回退默认目录（配置只有这一项）"""
+    """读 qfs-config.json 的 files_dir（存的是用户所选的上级目录，qfs 子目录由程序自动建）；
+    旧布局（内容散放在上级目录里）启动时一次性挪进 qfs/。不合法就回退默认目录（配置只有这一项）"""
+    global _storage_migrated_from
     try:
         with open(CONFIG_FILE, encoding="utf-8") as f:
             configured = json.load(f).get("files_dir")
@@ -189,18 +221,29 @@ def load_files_dir():
         log.exception("配置文件读取失败，回退默认目录: %s", CONFIG_FILE)
         configured = None
     if isinstance(configured, str) and configured.strip() and os.path.isabs(configured.strip()):
-        target = os.path.normpath(configured.strip())
-        reason = _files_dir_reject_reason(target)
+        parent = os.path.normpath(configured.strip())
+        root = _storage_root_for(parent)
+        reason = _files_dir_reject_reason(root)
         if reason:
-            log.error("配置的存储目录不安全（%s），回退默认目录: %s", reason, target)
+            log.error("配置的存储目录不安全（%s），回退默认目录: %s", reason, root)
         else:
             try:
-                os.makedirs(target, exist_ok=True)
-                if os.access(target, os.W_OK):
-                    return target
-                log.error("配置的存储目录不可写，回退默认目录: %s", target)
+                os.makedirs(root, exist_ok=True)
             except OSError:
-                log.exception("配置的存储目录无法创建，回退默认目录: %s", target)
+                log.exception("配置的存储目录无法创建，回退默认目录: %s", root)
+                root = None
+            if root is not None:
+                try:
+                    if _migrate_scattered_into_qfs(parent, root):
+                        _storage_migrated_from = parent
+                except (OSError, RuntimeError) as e:
+                    log.exception("把旧布局内容搬进 qfs/ 失败: %s", parent)
+                    print(f"  [错误] 把 {parent} 里的内容搬进 qfs/ 子目录失败：{e}")
+                    print("         请关闭占用这些文件的程序（下载、预览、同步盘等）后重新启动。")
+                    sys.exit(1)
+                if os.access(root, os.W_OK):
+                    return root
+                log.error("配置的存储目录不可写，回退默认目录: %s", root)
     elif configured is not None:
         log.warning("配置里的 files_dir 不合法（需绝对路径），回退默认目录: %r", configured)
     try:
@@ -230,6 +273,9 @@ FILES_DIR = load_files_dir()
 LOG_DIR = os.path.join(FILES_DIR, ".logs")
 LOG_FILE = os.path.join(LOG_DIR, "app.log")
 setup_file_logging()
+
+if _storage_migrated_from:
+    log.info("旧布局迁移完成: %s 下的内容已全部放入 %s", _storage_migrated_from, os.path.abspath(FILES_DIR))
 
 
 def normalize_username(username):
@@ -2284,22 +2330,31 @@ def admin_set_config():
         return bad_request("必须是绝对路径")
     if not os.path.isdir(path):
         return bad_request("目录不存在")
-    reason = _files_dir_reject_reason(path)
+    # 所选目录只当"上级目录"：内容统一放进它下面的 qfs 子目录，不散在用户目录里；
+    # 配置里存的就是所选目录本身，qfs/ 由启动时自动建（选的本身是 qfs 目录就直接用它）
+    target = _storage_root_for(path)
+    reason = _files_dir_reject_reason(target)
     if reason:
         return bad_request(reason)
-    probe = os.path.join(path, f".qfs-write-test-{os.getpid()}")
+    try:
+        os.makedirs(target, exist_ok=True)
+    except OSError:
+        log.exception("存储目录创建失败: %s", target)
+        return bad_request("无法创建 qfs 子目录，请换一个目录")
+    probe = os.path.join(target, f".qfs-write-test-{os.getpid()}")
     try:
         with open(probe, "w", encoding="utf-8") as f:
             f.write("ok")
         os.remove(probe)
     except OSError:
-        log.exception("存储目录写入测试失败: %s", path)
+        log.exception("存储目录写入测试失败: %s", target)
         return bad_request("该目录不可写，请换一个")
-    if os.path.normcase(path) == os.path.normcase(os.path.abspath(FILES_DIR)):
-        return jsonify({"ok": True, "need_restart": False, "files_dir": path})
+    if os.path.normcase(target) == os.path.normcase(os.path.abspath(FILES_DIR)):
+        return jsonify({"ok": True, "need_restart": False, "files_dir": target})
     save_files_dir(path)
-    log.info("存储目录已改为: %s（重启生效，原目录 %s）", path, os.path.abspath(FILES_DIR))
-    return jsonify({"ok": True, "need_restart": True, "files_dir": path})
+    log.info("存储目录已改为: %s（所选目录 %s，内容固定放在其下 qfs；重启生效，原目录 %s）",
+             target, path, os.path.abspath(FILES_DIR))
+    return jsonify({"ok": True, "need_restart": True, "files_dir": target})
 
 
 @app.route('/api/admin/fs')

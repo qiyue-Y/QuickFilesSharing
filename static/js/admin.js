@@ -422,7 +422,7 @@ async function applyDir(path) {
         const note = $('dir-note');
         if (res.need_restart) {
             note.hidden = false;
-            note.textContent = `已保存新目录，重启后生效。原目录 ${oldDir} 里的文件不会自动搬过去。`;
+            note.textContent = `已保存，重启后生效：内容将存放在 ${res.files_dir}。原目录 ${oldDir} 里的文件不会自动搬过去。`;
             toast('已保存，重启后生效', 'warn');
             hintRestart();
         } else {

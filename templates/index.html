@@ -46,7 +46,12 @@
                         <path d="M12.5 12.5h2v2h-2z"></path>
                     </svg><span>二维码</span>
                 </button>
-                <a class="hud-link" id="admin-link" href="/admin" title="存储目录 / 用户清理 / 运行日志（仅本机）" hidden>管理台</a>
+                <a class="hud-link" id="admin-link" href="/admin" title="存储目录 / 用户清理 / 运行日志（仅本机）" hidden><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true">
+                    <path d="M13.3 4.7h-6"></path>
+                    <path d="M9.3 11.3H3.3"></path>
+                    <circle cx="11.3" cy="11.3" r="2"></circle>
+                    <circle cx="4.7" cy="4.7" r="2"></circle>
+                </svg><span>管理台</span></a>
                 <span class="hud-sep" id="hud-disk-sep" aria-hidden="true" hidden></span>
                 <span class="hud-disk" id="hud-disk" hidden></span>
             </div>
@@ -66,45 +71,6 @@
         </header>
 
         <div class="grid2" id="main-grid" hidden>
-            <section class="panel reveal">
-                <div class="panel-head">
-                    <div class="panel-titles">
-                        <h2>文件库</h2>
-                        <p class="zsub">全站共用，捞起就能带走 · 同一时刻只跑一个传输</p>
-                    </div>
-                    <div class="upload-actions">
-                        <label class="qbtn primary" title="选择整个文件夹上传，保留目录结构（空文件夹不会上传）">
-                            上传文件夹
-                            <input type="file" id="dir-input" webkitdirectory multiple>
-                        </label>
-                        <label class="qbtn primary" title="支持 30GB 以内的文件，可多选，或拖到页面任意位置">
-                            上传文件
-                            <input type="file" id="file-input" multiple>
-                        </label>
-                    </div>
-                </div>
-                <div class="file-toolbar" id="file-toolbar" hidden>
-                    <label class="pick-all"><input type="checkbox" id="pick-all"><span>全选</span></label>
-                    <span class="pick-count" id="pick-count">未选择文件</span>
-                    <span class="pick-busy" id="pick-busy" hidden></span>
-                    <button type="button" class="qbtn sm danger" id="batch-del" disabled>删除选中</button>
-                    <button type="button" class="qbtn sm" id="batch-dl" disabled>下载选中</button>
-                </div>
-                <div id="file-list"></div>
-                <details class="verify-help">
-                    <summary>下载后怎么校验文件完整性？</summary>
-                    <div class="verify-hint">
-                        把命令复制到<strong>接收端电脑</strong>执行，文件名换成实际下载到的名字
-                        （浏览器遇到同名文件可能加了 <code>(1)</code>），输出的校验码与页面上的 SHA-256 比对。
-                    </div>
-                    <div class="verify-list" id="verify-help-box"></div>
-                    <div class="verify-hint">
-                        只比对 <strong>64 位十六进制字符</strong>，<strong>大小写和空格不用管</strong>；
-                        certutil 的输出常带空格和大写，只看哈希那一行。
-                    </div>
-                </details>
-            </section>
-
             <div class="side-col">
                 <figure class="gallery">
                     <img src="/static/img/monet-lilies.jpg" alt="暮色中的粉色睡莲" width="2048" height="2048">
@@ -130,6 +96,45 @@
                     </div>
                 </section>
             </div>
+
+            <section class="panel reveal">
+                <div class="panel-head">
+                    <div class="panel-titles">
+                        <h2>文件库</h2>
+                        <p class="zsub">全站共用，捞起就能带走 · 同一时刻只跑一个传输</p>
+                    </div>
+                    <div class="upload-actions">
+                        <label class="qbtn primary" title="选择整个文件夹上传，保留目录结构（空文件夹不会上传）">
+                            上传文件夹
+                            <input type="file" id="dir-input" webkitdirectory multiple>
+                        </label>
+                        <label class="qbtn primary" title="支持 30GB 以内的文件，可多选，或拖到页面任意位置">
+                            上传文件
+                            <input type="file" id="file-input" multiple>
+                        </label>
+                    </div>
+                </div>
+                <div class="file-toolbar" id="file-toolbar" hidden>
+                    <span class="pick-count" id="pick-count">未选择文件</span>
+                    <span class="pick-busy" id="pick-busy" hidden></span>
+                    <button type="button" class="qbtn sm danger" id="batch-del" disabled>删除选中</button>
+                    <button type="button" class="qbtn sm" id="batch-dl" disabled>下载选中</button>
+                    <button type="button" class="qbtn sm" id="batch-all" disabled>全部下载</button>
+                </div>
+                <div id="file-list"></div>
+                <details class="verify-help">
+                    <summary>下载后怎么校验文件完整性？</summary>
+                    <div class="verify-hint">
+                        把命令复制到<strong>接收端电脑</strong>执行，文件名换成实际下载到的名字
+                        （浏览器遇到同名文件可能加了 <code>(1)</code>），输出的校验码与页面上的 SHA-256 比对。
+                    </div>
+                    <div class="verify-list" id="verify-help-box"></div>
+                    <div class="verify-hint">
+                        只比对 <strong>64 位十六进制字符</strong>，<strong>大小写和空格不用管</strong>；
+                        certutil 的输出常带空格和大写，只看哈希那一行。
+                    </div>
+                </details>
+            </section>
         </div>
 
         <footer class="footer">仅限可信局域网使用 &middot; 无鉴权，用户名只用于记录上传人</footer>

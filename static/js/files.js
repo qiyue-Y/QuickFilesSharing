@@ -11,11 +11,11 @@ import { batchDownload } from './download.js';
 const listEl = document.getElementById('file-list');
 const modal = document.getElementById('hash-modal');
 const toolbar = document.getElementById('file-toolbar');
-const pickAll = document.getElementById('pick-all');
 const pickCount = document.getElementById('pick-count');
 const pickBusy = document.getElementById('pick-busy');
 const batchBtn = document.getElementById('batch-dl');
 const batchDel = document.getElementById('batch-del');
+const batchAll = document.getElementById('batch-all');
 
 function basename(path) {
     return path.split('/').pop();
@@ -159,11 +159,15 @@ function appendWhoTags(fname, uploaders) {
 }
 
 /** 目录行：可勾选（含全部子文件）、点整行展开/收起；名称下方是 zip 状态区 */
+/* 目录展开状态：默认收起；记在内存里跨列表重绘保留，上传完成后的刷新不再把目录树全部展开 */
+const expandedDirs = new Set();
+
 function makeDirCell(node) {
     const cell = document.createElement('div');
     cell.className = 'dcell';
     cell.dataset.path = node.path;
     cell.dataset.files = String(node.count);
+    if (!expandedDirs.has(node.path)) cell.classList.add('collapsed');
     cell.innerHTML = `
         <div class="frow drow">
             <input type="checkbox" class="fpick" aria-label="选择目录下所有文件">
@@ -269,27 +273,12 @@ function refreshDirChecks() {
 }
 
 function syncToolbar() {
-    const total = pickableFileCells().length;
     const n = selected.size;
     pickCount.textContent = n ? `已选 ${n} 个文件` : '未选择文件';
-    pickAll.disabled = total === 0;
-    pickAll.checked = n > 0 && n === total;
-    pickAll.indeterminate = n > 0 && n < total;
     batchBtn.disabled = n === 0 || batchRunning;
     batchDel.disabled = n === 0 || batchRunning;
+    batchAll.disabled = pickableFileCells().length === 0 || batchRunning;
 }
-
-pickAll.addEventListener('change', () => {
-    selected.clear();
-    const on = pickAll.checked;
-    for (const cell of pickableFileCells()) {
-        const box = cell.querySelector('.fpick');
-        if (box) box.checked = on;
-        if (on) selected.add(cell.dataset.path);
-    }
-    refreshDirChecks();
-    syncToolbar();
-});
 
 listEl.addEventListener('change', e => {
     const box = e.target.closest && e.target.closest('.fpick');
@@ -354,6 +343,37 @@ batchBtn.addEventListener('click', async () => {
         await batchDownload(items, {
             onProgress: (i, total, item) => {
                 pickBusy.textContent = `批量下载 ${i}/${total}：${basename(item.path)}`;
+            },
+        });
+    } finally {
+        batchRunning = false;
+        pickBusy.hidden = true;
+        pickBusy.textContent = '';
+        syncToolbar();
+    }
+});
+
+/** 全部下载的目标：库根下的目录各打一个 zip，根级文件逐个下载 */
+function allTargets() {
+    const items = [];
+    for (const el of listEl.children) {
+        if (el.classList.contains('dcell')) items.push({ type: 'dir', path: el.dataset.path });
+        else if (el.classList.contains('fcell') && el.dataset.pickable === '1') items.push({ type: 'file', path: el.dataset.path });
+    }
+    return items;
+}
+
+batchAll.addEventListener('click', async () => {
+    if (batchRunning) return;
+    const items = allTargets();
+    if (items.length === 0) return;
+    batchRunning = true;
+    pickBusy.hidden = false;
+    syncToolbar();
+    try {
+        await batchDownload(items, {
+            onProgress: (i, total, item) => {
+                pickBusy.textContent = `全部下载 ${i}/${total}：${basename(item.path)}`;
             },
         });
     } finally {
@@ -489,6 +509,7 @@ function hitRow(path) {
     while (parent && parent !== listEl) {
         if (parent.classList && parent.classList.contains('dcell')) {
             parent.classList.remove('collapsed');
+            expandedDirs.add(parent.dataset.path);
         }
         parent = parent.parentElement;
     }
@@ -562,6 +583,8 @@ listEl.addEventListener('click', e => {
     const dirCell = e.target.closest('.dcell');
     if (!dirCell) return;
     dirCell.classList.toggle('collapsed');
+    if (dirCell.classList.contains('collapsed')) expandedDirs.delete(dirCell.dataset.path);
+    else expandedDirs.add(dirCell.dataset.path);
 });
 
 /* ---------- 弹窗 ---------- */

@@ -40,14 +40,14 @@
         <div class="panel-head">
             <div class="panel-titles">
                 <h2>存储目录</h2>
-                <p class="zsub">上传的文件保存在这里，日志在其中的 .logs/ 下；留言库仍在程序目录</p>
+                <p class="zsub">选一个上级目录，文件统一放进它下面的 qfs/ 子目录（日志在 qfs/.logs/）；留言库仍在程序目录</p>
             </div>
         </div>
         <div class="admin-path" id="current-dir">读取中…</div>
         <p class="admin-note" id="dir-note" hidden></p>
         <div class="admin-row">
             <button type="button" class="qbtn primary" id="pick-dir">更换目录</button>
-            <span class="admin-hint">更换后需重启服务才生效；新目录里的现有文件不会自动搬，但一级子文件夹会在下次启动并入共享文件库</span>
+            <span class="admin-hint">更换后需重启服务才生效；会在所选目录下新建 qfs/ 并只使用它；如果所选目录本身就是旧的文件库目录，旧内容会在下次启动时自动搬进 qfs/</span>
         </div>
     </section>
 
