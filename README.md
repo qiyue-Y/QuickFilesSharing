@@ -82,3 +82,8 @@ Linux 服务器：`gunicorn -c gunicorn.conf.py http_messages_share:app`
 ## 许可证
 
 MIT，见 `LICENSE`。内置的离线二维码库 `static/js/vendor/qrcode.js` 版权归 Kazuhiko Arase（MIT），其声明随文件保留。
+
+页面自托管的三款字体（`static/fonts/`）按各自授权随本项目分发，条款全文见 [`static/fonts/LICENSES.md`](static/fonts/LICENSES.md)：
+
+- **Space Grotesk、Cormorant Garamond、Cascadia Code**：SIL Open Font License 1.1（Cascadia Code 另有 Microsoft 附加条款）。
+- **霞鹜新致宋（LXGW Neo ZhiSong）**：衍生于 IPA 字体，按 [IPA Font License 1.0](https://opensource.org/licenses/ipa) 使用与分发。按该协议 FAQ §3.3.2，网站需提供让用户换回 IPA 原始字体的方法：如果你更希望看到 IPA 原始字体，可以用浏览器设置或扩展禁用/覆盖网页字体——Firefox 把 `about:config` 里的 `gfx.downloadable_fonts.enabled` 设为 `false` 即停用网页字体；Chrome / Edge 等可用 Stylus 一类扩展把页面字体强制为本地安装的 [IPAex明朝 / IPAmj明朝](https://moji.or.jp/ipafont/ipafontdownload)。其余字体均可通过同样的方式替换。

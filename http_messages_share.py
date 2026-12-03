@@ -38,6 +38,8 @@ from urllib.parse import quote
 
 # Windows 注册表可能把 .js 的 Content Type 改成 text/plain，浏览器会按严格 MIME 拒绝执行 ES Module
 mimetypes.add_type('text/javascript', '.js')
+# Python 的 mimetypes 默认不认识 .woff2，不补会以 octet-stream 下发，部分浏览器（Safari）会拒绝加载字体
+mimetypes.add_type('font/woff2', '.woff2')
 
 app = Flask(__name__)
 # 30GB 最大上传大小 (30 * 1024^3 字节)

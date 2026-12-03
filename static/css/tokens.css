@@ -42,6 +42,26 @@
                    U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
 }
 
+/* 霞鹜新致宋（自托管，全站中文字；IPA Font License 1.0，授权与换回原始字体的方法见 fonts/LICENSES.md） */
+@font-face {
+    font-family: "LXGW Neo ZhiSong";
+    font-style: normal;
+    font-weight: 400;
+    font-display: swap;
+    src: local("LXGW Neo ZhiSong"), local("霞鹜新致宋"),
+         url("/static/fonts/lxgw-neo-zhisong.woff2") format("woff2");
+}
+
+/* Cascadia Code（自托管，哈希/日志/命令等等宽位；OFL 1.1，授权见 fonts/LICENSES.md） */
+@font-face {
+    font-family: "Cascadia Code";
+    font-style: normal;
+    font-weight: 400;
+    font-display: swap;
+    src: local("Cascadia Code"),
+         url("/static/fonts/cascadia-code-latin.woff2") format("woff2");
+}
+
 :root {
     /* ---- 通道组：色相在这里定义一次。要带透明度就写 rgba(var(--rgb-gold), .55)，
             整色就写 rgb(var(--rgb-gold))。换色只改这一行。 ---- */
@@ -88,8 +108,8 @@
 
     /* ---- 字体 ---- */
     --qfs-font-display: "Cormorant Garamond", "EB Garamond", Garamond, Georgia, "Times New Roman", serif;
-    --qfs-font-classic: Georgia, "Times New Roman", "Songti SC", "STSong", "SimSun", serif;
-    --qfs-font-serif: "Space Grotesk", "LXGW WenKai", "霞鹜文楷", Georgia, "Songti SC", "STSong", serif;
-    --qfs-font-sans: "Space Grotesk", "LXGW WenKai", "霞鹜文楷", "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
-    --qfs-font-mono: "Maple Mono CN", "Maple Mono", "Cascadia Code", "Cascadia Mono", Consolas, "Courier New", monospace;
+    --qfs-font-classic: "LXGW Neo ZhiSong", Georgia, "Times New Roman", "Songti SC", "STSong", serif;
+    --qfs-font-serif: "Space Grotesk", "LXGW Neo ZhiSong", Georgia, "Songti SC", "STSong", serif;
+    --qfs-font-sans: "Space Grotesk", "LXGW Neo ZhiSong", "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+    --qfs-font-mono: "Cascadia Code", "Cascadia Mono", "LXGW Neo ZhiSong", Consolas, "Courier New", monospace;
 }
