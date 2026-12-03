@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="360" viewBox="0 0 1200 360" role="img" aria-labelledby="qfsTitle qfsDesc">
+  <title id="qfsTitle">QuickFilesSharing</title>
+  <desc id="qfsDesc">局域网留言板与大文件快传：一个 Python 文件启动，浏览器互传文件与留言，免客户端、免账号、免构建；右侧为睡莲池拱框展品与文件、留言浮卡。</desc>
+
+  <defs>
+    <linearGradient id="qfsBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#102a34"/>
+      <stop offset="1" stop-color="#0d2027"/>
+    </linearGradient>
+    <linearGradient id="qfsGold" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff8e8"/>
+      <stop offset="1" stop-color="#e7c184"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1200" height="360" rx="20" fill="url(#qfsBg)"/>
+  <rect x="1" y="1" width="1198" height="358" rx="19" fill="none" stroke="#33525d" stroke-opacity=".55"/>
+
+  <g stroke="#2f5f6b" fill="none" stroke-width="1.5" opacity=".38">
+    <ellipse cx="170" cy="392" rx="290" ry="46"/>
+    <ellipse cx="170" cy="392" rx="190" ry="30"/>
+    <ellipse cx="170" cy="392" rx="100" ry="16"/>
+  </g>
+
+  <g id="title-block" transform="translate(64 66)">
+    <text x="0" y="0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="19" letter-spacing="2.5" fill="#a7b8b6">局域网共享站 · 留言板 + 大文件快传</text>
+    <text x="-3" y="74" font-family="Cormorant Garamond, Georgia, 'Songti SC', serif" font-size="62" font-weight="600" fill="url(#qfsGold)">QuickFilesSharing</text>
+    <text x="0" y="120" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="24" fill="#efe6d4">一个 Python 文件跑起来的局域网共享站</text>
+    <text x="0" y="154" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="21" fill="#a7b8b6">浏览器互传大文件与留言：免客户端、免账号、免构建。</text>
+
+    <g transform="translate(0 186)">
+      <rect x="0" y="0" width="134" height="34" rx="17" fill="#16323c" stroke="#33525d"/>
+      <text x="18" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="17" fill="#e7c184">Python 3.13</text>
+
+      <rect x="148" y="0" width="70" height="34" rx="17" fill="#16323c" stroke="#33525d"/>
+      <text x="166" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="17" fill="#e7c184">MIT</text>
+
+      <rect x="232" y="0" width="184" height="34" rx="17" fill="#16323c" stroke="#33525d"/>
+      <text x="250" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="17" fill="#e7c184">30GB · 分片续传</text>
+
+      <rect x="430" y="0" width="158" height="34" rx="17" fill="#16323c" stroke="#33525d"/>
+      <text x="448" y="23" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="17" fill="#e7c184">SHA-256 校验</text>
+    </g>
+  </g>
+
+  <g id="pond-arch">
+    <path d="M 850 322 L 850 190 A 100 100 0 0 1 1050 190 L 1050 322" fill="#0d2027" stroke="#e7c184" stroke-opacity=".8" stroke-width="1.6"/>
+    <path d="M 864 322 L 864 192 A 86 86 0 0 1 1036 192 L 1036 322" fill="none" stroke="#e7c184" stroke-opacity=".32" stroke-width="1"/>
+
+    <g stroke="#2f5f6b" fill="none" stroke-width="1.4" opacity=".8">
+      <ellipse cx="950" cy="292" rx="70" ry="12"/>
+      <ellipse cx="950" cy="292" rx="44" ry="7"/>
+      <ellipse cx="950" cy="292" rx="24" ry="4" stroke="#86bb9d" stroke-opacity=".55"/>
+    </g>
+
+    <g id="lily">
+      <ellipse cx="928" cy="284" rx="24" ry="8" fill="#86bb9d" opacity=".92"/>
+      <path d="M 928 284 L 951 279 L 943 290 Z" fill="#0d2027"/>
+      <ellipse cx="973" cy="293" rx="15" ry="5.5" fill="#86bb9d" opacity=".65"/>
+      <ellipse cx="936" cy="264" rx="6.5" ry="13" transform="rotate(-20 936 264)" fill="#f2cf8f"/>
+      <ellipse cx="947" cy="262" rx="6.5" ry="13" transform="rotate(12 947 262)" fill="#efe6d4"/>
+      <ellipse cx="941" cy="268" rx="5.5" ry="11" fill="#e08ba0" opacity=".85"/>
+    </g>
+
+    <g id="float-cards">
+      <rect x="884" y="126" width="132" height="36" rx="8" fill="#16323c" stroke="#33525d"/>
+      <text x="898" y="150" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" fill="#a7b8b6">留言板 · 5s 刷新</text>
+
+      <rect x="884" y="176" width="132" height="42" rx="8" fill="#16323c" stroke="#33525d"/>
+      <text x="898" y="196" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" fill="#efe6d4">report.zip</text>
+      <rect x="898" y="204" width="88" height="6" rx="3" fill="#33525d"/>
+      <rect x="898" y="204" width="57" height="6" rx="3" fill="#e7c184"/>
+      <text x="992" y="212" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" fill="#86bb9d">✓</text>
+    </g>
+
+    <circle cx="874" cy="238" r="2.5" fill="#f2cf8f" opacity=".8"/>
+    <circle cx="1022" cy="216" r="2" fill="#fff8e8" opacity=".65"/>
+    <circle cx="1004" cy="118" r="1.8" fill="#f2cf8f" opacity=".7"/>
+  </g>
+</svg>

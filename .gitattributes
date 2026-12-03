@@ -1,3 +1,5 @@
 # 竞稿静态页只是历史存档，不参与运行时，也不该进 GitHub 的语言统计
 # （它们 0.21 MB HTML > 后端 0.05 MB Python，导致仓库标签显示 HTML）
 design-archive/** linguist-documentation
+# README 装饰 SVG 同理：不参与运行时，不进语言统计
+assets/readme/*.svg linguist-documentation

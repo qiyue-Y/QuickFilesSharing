@@ -5,6 +5,10 @@
 [![MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 ![no build step](https://img.shields.io/badge/build%20step-none-informational)
 
+<p align="center">
+  <img src="./assets/readme/hero.svg" width="100%" alt="QuickFilesSharing：局域网留言板与大文件快传，一个 Python 文件启动，免客户端、免账号">
+</p>
+
 > **LAN message board + big-file transfer, one Python file.** Start it on a Windows PC and every other machine or phone on the same network can push files and paste text from a browser — no client to install, no account, no build step, no cloud. One shared file library and one shared board for everyone; the user name only records who uploaded a file. **Trusted-LAN only: it has no authentication, so don't expose it to the internet** (see [Security boundaries](#安全边界部署前请读这一段)).
 
 局域网留言板 + 大文件快传服务。Windows 电脑上启动，同一局域网的电脑 / 手机用浏览器打开即可互传文本与文件，无需账号密码，无需装客户端。
